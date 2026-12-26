@@ -1424,6 +1424,39 @@ mod tests {
     }
 
     #[test]
+    fn const_stride_mul_ge_accepts_packed_indices() {
+        let py = r#"
+from nytro import verified, Slice, MutSlice, u8, i64, requires
+
+@verified
+def packed_stride(data: Slice[u8], out: MutSlice[u8], n: i64) -> i64:
+    requires(n >= 1 and n <= 1000000)
+    requires(len(data) >= n * 12)
+    requires(len(out) >= n * 2)
+    for i in range(0, n):
+        out[i * 2] = data[12 * i + 0]
+        out[i * 2 + 1] = data[12 * i + 11]
+    return n
+"#;
+        let mut module = frontend::parse_python_module("packed_stride_test", py).expect("parse");
+        let ae_stats = aegraph::optimize_module(&mut module);
+        let pyvir_text = module.to_canonical_pyvir();
+        eprintln!("PYVIR:\n{pyvir_text}");
+        let verified = verifier::verify_module_with_aegraph(&module, Some(&ae_stats))
+            .expect("verifier must accept const-stride mul_ge");
+        let report = nytro_checker::verify_certificate(
+            &verified.pyrcert_text,
+            Some(&pyvir_text),
+        );
+        if let Err(e) = &report {
+            eprintln!("PYVIR:\n{pyvir_text}\nCERT:\n{}", verified.pyrcert_text);
+            panic!("checker failed: {e:?}");
+        }
+        let r = report.unwrap();
+        assert!(r.semantic_witnesses_bound);
+    }
+
+    #[test]
     fn verifier_and_tcb_accept_mul_ge_int_float_div_and_f32_literals() {
         let py = r#"
 from nytro import verified, Slice, MutSlice, f32, f64, i64, requires
