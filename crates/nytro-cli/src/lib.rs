@@ -113,12 +113,31 @@ fn is_msvc_compiler(cc_bin: &str) -> bool {
 }
 
 fn detect_python_libs_dir(python_include: &Path) -> Option<PathBuf> {
-    let libs = python_include.parent()?.join("libs");
-    if libs.is_dir() {
-        Some(libs)
-    } else {
-        None
+    if let Some(libs) = python_include.parent().map(|p| p.join("libs")) {
+        if libs.is_dir() {
+            return Some(libs);
+        }
     }
+    for py in ["python3", "python"] {
+        if let Ok(out) = Command::new(py)
+            .args([
+                "-c",
+                "import os, sys; print(os.path.join(sys.base_prefix, 'libs'))",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    let pb = PathBuf::from(&s);
+                    if pb.is_dir() {
+                        return Some(pb);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn invoke_msvc_shared_build(
