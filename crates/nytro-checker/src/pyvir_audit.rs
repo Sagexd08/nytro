@@ -355,6 +355,28 @@ enum VExpr {
     Call { name: String, args: Vec<VExpr> },
 }
 
+fn is_f32_safe_vfloat(expr: &VExpr) -> bool {
+    match expr {
+        VExpr::Float(v) => v.is_finite() && (*v as f32).is_finite(),
+        VExpr::UnaryNeg(inner) => {
+            matches!(inner.as_ref(), VExpr::Float(v) if v.is_finite() && (*v as f32).is_finite())
+        }
+        _ => false,
+    }
+}
+
+fn float_binop_vty(lt: VTy, rt: VTy, lhs: &VExpr, rhs: &VExpr) -> VTy {
+    if (matches!(lt, VTy::F32 | VTy::F16) && is_f32_safe_vfloat(rhs))
+        || (matches!(rt, VTy::F32 | VTy::F16) && is_f32_safe_vfloat(lhs))
+    {
+        VTy::F32
+    } else if lt == VTy::F64 || rt == VTy::F64 {
+        VTy::F64
+    } else {
+        VTy::F32
+    }
+}
+
 #[derive(Clone, Debug)]
 enum VStmt {
     Let { name: String, ty: Option<VTy>, value: VExpr, line: usize },
@@ -923,6 +945,8 @@ struct MiniDbm {
     sum_le: Vec<(String, String, String)>,
     /// Recorded multiplicative upper bounds `(lhs, rhs, fac, is_eq)` meaning `lhs <= rhs * fac` (or `==`).
     mul_le: Vec<(String, String, MulFactor, bool)>,
+    /// Recorded multiplicative lower bounds `(lhs, rhs, fac)` meaning `lhs >= rhs * fac`.
+    mul_ge: Vec<(String, String, MulFactor)>,
 }
 
 impl MiniDbm {
@@ -933,6 +957,7 @@ impl MiniDbm {
             dist: Vec::new(),
             sum_le: Vec::new(),
             mul_le: Vec::new(),
+            mul_ge: Vec::new(),
         };
         d.node("0");
         d
@@ -983,6 +1008,9 @@ impl MiniDbm {
         self.dist[ui][ui] = 0;
         self.sum_le.retain(|(a, b, c)| a != u && b != u && c != u);
         self.mul_le.retain(|(a, b, f, _)| {
+            a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
+        });
+        self.mul_ge.retain(|(a, b, f)| {
             a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
         });
         self.add_lower(u, lo);
@@ -1341,6 +1369,29 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
                         env.dbm.add_diff(&rhs, &lhs, 0);
                     }
                     _ => {}
+                }
+            }
+        }
+        for (lhs, rhs, fac) in env.dbm.mul_ge.clone() {
+            let (r_lo, _) = env.dbm.interval(&rhs);
+            match fac {
+                MulFactor::Var(fv) => {
+                    let (f_lo, _) = env.dbm.interval(&fv);
+                    if r_lo >= 0 && f_lo >= 0 {
+                        env.dbm.add_lower(&lhs, r_lo.saturating_mul(f_lo));
+                    }
+                    if r_lo >= 1 && f_lo >= 1 {
+                        env.dbm.add_diff(&rhs, &lhs, 0);
+                        env.dbm.add_diff(&fv, &lhs, 0);
+                    }
+                }
+                MulFactor::Const(c) => {
+                    if r_lo >= 0 && c >= 0 {
+                        env.dbm.add_lower(&lhs, r_lo.saturating_mul(c));
+                    }
+                    if c >= 1 && r_lo >= 1 {
+                        env.dbm.add_diff(&rhs, &lhs, 0);
+                    }
                 }
             }
         }
@@ -2617,7 +2668,7 @@ fn audit_expr(
                 return Ok((VTy::Bool, None, FSign::Any));
             }
             if lt.is_float() || rt.is_float() {
-                let res_ty = if lt == VTy::F64 || rt == VTy::F64 { VTy::F64 } else { VTy::F32 };
+                let res_ty = float_binop_vty(lt, rt, lhs, rhs);
                 let sign = match op.as_str() {
                     "+" => match (lfs, rfs) {
                         (FSign::StrictPos, FSign::NonNeg | FSign::StrictPos)
@@ -2641,10 +2692,19 @@ fn audit_expr(
                         }
                     }
                     "/" => {
+                        let effective_rfs = if rfs == FSign::Any && rt.is_int() && res_ty != VTy::F16 {
+                            match ri {
+                                Some((lo, _)) if lo > 0 => FSign::StrictPos,
+                                Some((_, hi)) if hi < 0 => FSign::StrictNeg,
+                                _ => rfs,
+                            }
+                        } else {
+                            rfs
+                        };
                         let rule = cur.pop("DIV_NONZERO_F64", line)?;
                         match rule {
                             CertRule::DivNonzeroF64 { sign: c_sign, line: rln } => {
-                                let ok = match (c_sign.as_str(), rfs) {
+                                let ok = match (c_sign.as_str(), effective_rfs) {
                                     ("STRICT_POS", FSign::StrictPos) => true,
                                     ("STRICT_NEG", FSign::StrictNeg) => true,
                                     _ => false,
@@ -2653,11 +2713,11 @@ fn audit_expr(
                                     return Err(err(
                                         *rln,
                                         format!(
-                                            "WITNESS_FABRICATED: DIV_NONZERO_F64 claims `{c_sign}` at PyVIR line {line}, but divisor sign is `{rfs:?}`"
+                                            "WITNESS_FABRICATED: DIV_NONZERO_F64 claims `{c_sign}` at PyVIR line {line}, but divisor sign is `{effective_rfs:?}`"
                                         ),
                                     ));
                                 }
-                                if rfs == FSign::StrictPos {
+                                if effective_rfs == FSign::StrictPos {
                                     match lfs {
                                         FSign::StrictPos => FSign::StrictPos,
                                         FSign::NonNeg => FSign::NonNeg,
@@ -2943,7 +3003,7 @@ fn audit_expr(
                 let (lt, li, lfs) = audit_expr(env, &args[0], line, cur)?;
                 let (rt, ri, rfs) = audit_expr(env, &args[1], line, cur)?;
                 if lt.is_float() || rt.is_float() {
-                    let ft = if lt == VTy::F64 || rt == VTy::F64 { VTy::F64 } else { VTy::F32 };
+                    let ft = float_binop_vty(lt, rt, &args[0], &args[1]);
                     let fsign = if name == "max" {
                         match (lfs, rfs) {
                             (FSign::StrictPos, _) | (_, FSign::StrictPos) => FSign::StrictPos,
@@ -3086,29 +3146,72 @@ fn bind_bounds(
                     ),
                 ));
             }
-            let entailed = (|| {
-                let (rows_v, cols_v) = env.shapes_2d.get(buf)?;
-                let (r_var, c_stride, c_var) = extract_2d_index(index)?;
-                if c_stride != *cols_v {
-                    return None;
-                }
-                let (act_r_lo, _) = env.dbm.interval(&r_var);
-                let (act_c_lo, _) = env.dbm.interval(&c_var);
-                let (act_s_lo, _) = env.dbm.interval(cols_v);
-                let act_r_slack = -env.dbm.max_diff(&r_var, rows_v)?;
-                let act_c_slack = -env.dbm.max_diff(&c_var, cols_v)?;
-                if act_r_lo >= *row_lo
-                    && act_r_slack >= *row_slack
-                    && act_c_lo >= *col_lo
-                    && act_c_slack >= *col_slack
-                    && act_s_lo >= *stride_min
-                {
-                    Some(())
-                } else {
+            let entailed = (*row_lo >= 0
+                && *row_slack >= 1
+                && *col_lo >= 0
+                && *col_slack >= 1
+                && *stride_min >= 1)
+                && (|| {
+                    let (m_lhs, m_rhs, c_var) =
+                        extract_2d_index_resolved(index, &env.expr_defs)?;
+                    let mut shape_candidates: Vec<(String, String)> = Vec::new();
+                    if let Some((rv, cv)) = env.shapes_2d.get(buf) {
+                        shape_candidates.push((rv.clone(), cv.clone()));
+                    }
+                    for (lhs, rhs, fac) in &env.dbm.mul_ge {
+                        if let MulFactor::Var(fv) = fac {
+                            if lhs == &len_node
+                                || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
+                            {
+                                shape_candidates.push((rhs.clone(), fv.clone()));
+                            }
+                        }
+                    }
+                    for (lhs, rhs, fac, is_eq) in &env.dbm.mul_le {
+                        if *is_eq {
+                            if let MulFactor::Var(fv) = fac {
+                                if lhs == &len_node
+                                    || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
+                                {
+                                    shape_candidates.push((rhs.clone(), fv.clone()));
+                                    if fv != rhs {
+                                        shape_candidates.push((fv.clone(), rhs.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let (act_c_lo, _) = env.dbm.interval(&c_var);
+                    for (rows_v, cols_v) in &shape_candidates {
+                        let r_var = if m_rhs == *cols_v {
+                            &m_lhs
+                        } else if m_lhs == *cols_v {
+                            &m_rhs
+                        } else {
+                            continue;
+                        };
+                        let (act_r_lo, _) = env.dbm.interval(r_var);
+                        let (act_s_lo, _) = env.dbm.interval(cols_v);
+                        let Some(rd) = env.dbm.max_diff(r_var, rows_v) else {
+                            continue;
+                        };
+                        let Some(cd) = env.dbm.max_diff(&c_var, cols_v) else {
+                            continue;
+                        };
+                        let act_r_slack = -rd;
+                        let act_c_slack = -cd;
+                        if act_r_lo >= *row_lo
+                            && act_r_slack >= *row_slack
+                            && act_c_lo >= *col_lo
+                            && act_c_slack >= *col_slack
+                            && act_s_lo >= *stride_min
+                        {
+                            return Some(());
+                        }
+                    }
                     None
-                }
-            })()
-            .is_some();
+                })()
+                .is_some();
             if !entailed {
                 return Err(err(
                     *rln,
@@ -3964,13 +4067,60 @@ fn assume_int_cmp(
                     rec.push(format!("{a}{sym}{b}*{f_s}"));
                 }
                 let comm = if let MulFactor::Var(ref fv) = fac {
-                    Some((a.clone(), fv.clone(), MulFactor::Var(b.clone()), is_eq))
+                    if fv != &b {
+                        Some((a.clone(), fv.clone(), MulFactor::Var(b.clone()), is_eq))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
                 env.dbm.mul_le.push((a, b, fac, is_eq));
                 if let Some(c) = comm {
                     env.dbm.mul_le.push(c);
+                }
+            } else {
+                // Multiplicative lower bounds: `A >= B * C` or flipped `B * C <= A`
+                let mul_ge_pair = if let (Some(Lin::VarPlus(a, 0)), Some((b, fac))) =
+                    (extract_lin(lhs), extract_mul_rhs(rhs))
+                {
+                    if op == ">=" {
+                        Some((a, b, fac))
+                    } else {
+                        None
+                    }
+                } else if let (Some((b, fac)), Some(Lin::VarPlus(a, 0))) =
+                    (extract_mul_rhs(lhs), extract_lin(rhs))
+                {
+                    if op == "<=" {
+                        Some((a, b, fac))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((a, b, fac)) = mul_ge_pair {
+                    if let Some(rec) = record_preconds {
+                        let f_s = match &fac {
+                            MulFactor::Var(v) => v.clone(),
+                            MulFactor::Const(c) => c.to_string(),
+                        };
+                        rec.push(format!("{a}>={b}*{f_s}"));
+                    }
+                    let comm = if let MulFactor::Var(ref fv) = fac {
+                        if fv != &b {
+                            Some((a.clone(), fv.clone(), MulFactor::Var(b.clone())))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    env.dbm.mul_ge.push((a, b, fac));
+                    if let Some(c) = comm {
+                        env.dbm.mul_ge.push(c);
+                    }
                 }
             }
         }
@@ -4413,20 +4563,41 @@ fn extract_lin(e: &VExpr) -> Option<Lin> {
     }
 }
 
-fn extract_2d_index(e: &VExpr) -> Option<(String, String, String)> {
-    let VExpr::BinOp { op, lhs, rhs } = e else { return None };
+fn extract_2d_index_resolved(
+    e: &VExpr,
+    expr_defs: &HashMap<String, VExpr>,
+) -> Option<(String, String, String)> {
+    let resolved = match e {
+        VExpr::Var(v) => expr_defs.get(v).unwrap_or(e),
+        _ => e,
+    };
+    let VExpr::BinOp { op, lhs, rhs } = resolved else {
+        return None;
+    };
     if op != "+" {
         return None;
     }
-    let VExpr::Var(c_var) = rhs.as_ref() else { return None };
-    let VExpr::BinOp { op: mop, lhs: ml, rhs: mr } = lhs.as_ref() else { return None };
-    if mop != "*" {
-        return None;
-    }
-    let (VExpr::Var(r_var), VExpr::Var(cols_v)) = (ml.as_ref(), mr.as_ref()) else {
-        return None;
+    let match_mul = |m: &VExpr| -> Option<(String, String)> {
+        let m_res = match m {
+            VExpr::Var(v) => expr_defs.get(v).unwrap_or(m),
+            _ => m,
+        };
+        if let VExpr::BinOp { op: mop, lhs: a, rhs: b } = m_res {
+            if mop == "*" {
+                if let (VExpr::Var(u), VExpr::Var(v)) = (a.as_ref(), b.as_ref()) {
+                    return Some((u.clone(), v.clone()));
+                }
+            }
+        }
+        None
     };
-    Some((r_var.clone(), cols_v.clone(), c_var.clone()))
+    if let (Some((r, s)), VExpr::Var(c)) = (match_mul(lhs), rhs.as_ref()) {
+        return Some((r, s, c.clone()));
+    }
+    if let (VExpr::Var(c), Some((r, s))) = (lhs.as_ref(), match_mul(rhs)) {
+        return Some((r, s, c.clone()));
+    }
+    None
 }
 
 fn negate_cmp(e: &VExpr) -> Option<VExpr> {
@@ -4950,6 +5121,19 @@ fn build_bounds_smt_vc_audit(env: &AuditEnv, buf: &str, index: &VExpr) -> Option
                 }
             }
         }
+        for (lhs, rhs, fac) in &env.dbm.mul_ge {
+            let fac_in = match fac {
+                MulFactor::Var(fv) => syms.contains(fv),
+                MulFactor::Const(_) => false,
+            };
+            if syms.contains(lhs) || syms.contains(rhs) || fac_in {
+                added |= syms.insert(lhs.clone());
+                added |= syms.insert(rhs.clone());
+                if let MulFactor::Var(fv) = fac {
+                    added |= syms.insert(fv.clone());
+                }
+            }
+        }
     }
 
     let mut full = String::new();
@@ -4993,6 +5177,16 @@ fn build_bounds_smt_vc_audit(env: &AuditEnv, buf: &str, index: &VExpr) -> Option
         if syms.contains(lhs) && syms.contains(rhs) {
             let op_s = if *is_eq { "=" } else { "<=" };
             asserts.insert(format!("(assert ({op_s} {lhs} (* {rhs} {fac_s})))"));
+        }
+    }
+    for (lhs, rhs, fac) in &env.dbm.mul_ge {
+        let fac_s = match fac {
+            MulFactor::Var(fv) if syms.contains(fv) => fv.clone(),
+            MulFactor::Const(c) => smt_int_audit(*c),
+            _ => continue,
+        };
+        if syms.contains(lhs) && syms.contains(rhs) {
+            asserts.insert(format!("(assert (>= {lhs} (* {rhs} {fac_s})))"));
         }
     }
     for a in &asserts {

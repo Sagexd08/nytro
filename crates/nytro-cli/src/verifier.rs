@@ -257,6 +257,8 @@ struct DiffGraph {
     sum_le: Vec<(String, String, String)>,
     /// Recorded multiplicative upper bounds `(lhs, rhs, factor, is_eq)` meaning `lhs <= rhs * factor` (or `==`).
     mul_le: Vec<(String, String, MulFactor, bool)>,
+    /// Recorded multiplicative lower bounds `(lhs, rhs, factor)` meaning `lhs >= rhs * factor`.
+    mul_ge: Vec<(String, String, MulFactor)>,
 }
 
 impl DiffGraph {
@@ -267,6 +269,7 @@ impl DiffGraph {
             dist: Vec::new(),
             sum_le: Vec::new(),
             mul_le: Vec::new(),
+            mul_ge: Vec::new(),
         };
         g.ensure_node("0");
         g
@@ -319,6 +322,9 @@ impl DiffGraph {
         self.dist[ui][ui] = 0;
         self.sum_le.retain(|(a, b, c)| a != u && b != u && c != u);
         self.mul_le.retain(|(a, b, f, _)| {
+            a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
+        });
+        self.mul_ge.retain(|(a, b, f)| {
             a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
         });
         self.add_lower(u, lo);
@@ -852,6 +858,29 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
+            for (lhs, rhs, fac) in env.graph.mul_ge.clone() {
+                let (r_lo, _) = env.graph.interval(&rhs);
+                match fac {
+                    MulFactor::Var(fv) => {
+                        let (f_lo, _) = env.graph.interval(&fv);
+                        if r_lo >= 0 && f_lo >= 0 {
+                            env.graph.add_lower(&lhs, r_lo.saturating_mul(f_lo));
+                        }
+                        if r_lo >= 1 && f_lo >= 1 {
+                            env.graph.add_diff(&rhs, &lhs, 0);
+                            env.graph.add_diff(&fv, &lhs, 0);
+                        }
+                    }
+                    MulFactor::Const(c) => {
+                        if r_lo >= 0 && c >= 0 {
+                            env.graph.add_lower(&lhs, r_lo.saturating_mul(c));
+                        }
+                        if c >= 1 && r_lo >= 1 {
+                            env.graph.add_diff(&rhs, &lhs, 0);
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Anti-Gaming Spec-Vacuity Gate: check satisfiability & emit concrete witness!
@@ -926,6 +955,20 @@ impl<'a> FnVerifier<'a> {
                             witness.insert(lhs.clone(), new_r.saturating_mul(fv));
                         }
                         changed = true;
+                    }
+                }
+            }
+            for (lhs, rhs, fac) in &env.graph.mul_ge {
+                let fv = match fac {
+                    MulFactor::Var(v) => witness.get(v).copied(),
+                    MulFactor::Const(c) => Some(*c),
+                };
+                if let (Some(&lv), Some(&rv), Some(fv)) = (witness.get(lhs), witness.get(rhs), fv) {
+                    if let Some(prod) = rv.checked_mul(fv) {
+                        if prod >= i64::MIN as i128 && prod <= i64::MAX as i128 && lv < prod {
+                            witness.insert(lhs.clone(), prod);
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -1315,13 +1358,61 @@ impl<'a> FnVerifier<'a> {
                         let _ = writeln!(&mut self.smt2_buf, "(assert ({smt_op} {a} (* {b} {f_s})))");
                     }
                     let comm = if let MulFactor::Var(ref fv) = fac {
-                        Some((a.clone(), fv.clone(), MulFactor::Var(b.clone()), is_eq))
+                        if fv != &b {
+                            Some((a.clone(), fv.clone(), MulFactor::Var(b.clone()), is_eq))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
                     env.graph.mul_le.push((a, b, fac, is_eq));
                     if let Some(c) = comm {
                         env.graph.mul_le.push(c);
+                    }
+                } else {
+                    // Multiplicative lower bounds: `A >= B * C` or flipped `B * C <= A`
+                    let mul_ge_pair = if let (Some(LinAtom::VarPlus(a, 0)), Some((b, fac))) =
+                        (extract_lin_atom(lhs), extract_mul_rhs(rhs))
+                    {
+                        if op == BinOp::Ge {
+                            Some((a, b, fac))
+                        } else {
+                            None
+                        }
+                    } else if let (Some((b, fac)), Some(LinAtom::VarPlus(a, 0))) =
+                        (extract_mul_rhs(lhs), extract_lin_atom(rhs))
+                    {
+                        if op == BinOp::Le {
+                            Some((a, b, fac))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((a, b, fac)) = mul_ge_pair {
+                        if record_for_cert {
+                            let f_s = match &fac {
+                                MulFactor::Var(v) => v.clone(),
+                                MulFactor::Const(c) => c.to_string(),
+                            };
+                            self.req_checks_for_cert.push(format!("{a}>={b}*{f_s}"));
+                            let _ = writeln!(&mut self.smt2_buf, "(assert (>= {a} (* {b} {f_s})))");
+                        }
+                        let comm = if let MulFactor::Var(ref fv) = fac {
+                            if fv != &b {
+                                Some((a.clone(), fv.clone(), MulFactor::Var(b.clone())))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        env.graph.mul_ge.push((a, b, fac));
+                        if let Some(c) = comm {
+                            env.graph.mul_ge.push(c);
+                        }
                     }
                 }
             }
@@ -2410,7 +2501,7 @@ impl<'a> FnVerifier<'a> {
                     return Ok((Ty::Bool, None, F64Sign::Any));
                 }
                 if lt.is_float() || rt.is_float() {
-                    let res_ty = if lt == Ty::F64 || rt == Ty::F64 { Ty::F64 } else { Ty::F32 };
+                    let res_ty = crate::pyvir::float_binop_ty(lt, rt, lhs, rhs);
                     let sign = match op {
                         BinOp::Add => match (lfs, rfs) {
                             (F64Sign::StrictPos, F64Sign::NonNeg | F64Sign::StrictPos)
@@ -2434,7 +2525,16 @@ impl<'a> FnVerifier<'a> {
                             }
                         }
                         BinOp::Div => {
-                            match rfs {
+                            let effective_rfs = if rfs == F64Sign::Any && rt.is_int() && res_ty != Ty::F16 {
+                                match ri {
+                                    Some((lo, _)) if lo > 0 => F64Sign::StrictPos,
+                                    Some((_, hi)) if hi < 0 => F64Sign::StrictNeg,
+                                    _ => rfs,
+                                }
+                            } else {
+                                rfs
+                            };
+                            match effective_rfs {
                                 F64Sign::StrictPos => {
                                     self.rules.push("RULE DIV_NONZERO_F64 SIGN STRICT_POS".into());
                                     match lfs {
@@ -2737,7 +2837,7 @@ impl<'a> FnVerifier<'a> {
                         let (lt, li, lfs) = self.verify_expr(env, &args[0], *span)?;
                         let (rt, ri, rfs) = self.verify_expr(env, &args[1], *span)?;
                         if lt.is_float() || rt.is_float() {
-                            let ft = if lt == Ty::F64 || rt == Ty::F64 { Ty::F64 } else { Ty::F32 };
+                            let ft = crate::pyvir::float_binop_ty(lt, rt, &args[0], &args[1]);
                             let fsign = if name == "max" {
                                 // IEEE-754 `fmax`/`maxNum`: max(x, c) >= c even if x is NaN!
                                 match (lfs, rfs) {
@@ -2874,30 +2974,64 @@ impl<'a> FnVerifier<'a> {
             }
         }
 
-        // 4. 2D Row-Major Matrix Bounds Proof (`buf[row * cols + col]` under `shape_2d(buf, rows, cols)`):
-        //    `0 <= row < rows && 0 <= col < cols && cols >= 1 => 0 <= row * cols + col < rows * cols == len(buf)`!
-        if let Some((rows_v, cols_v)) = env.shapes_2d.get(buf) {
-            if let Some((r_var, c_stride, c_var)) = extract_2d_index(index) {
-                if c_stride == *cols_v {
-                    let (r_lo, _) = env.graph.interval(&r_var);
-                    let (c_lo, _) = env.graph.interval(&c_var);
-                    let (stride_lo, _) = env.graph.interval(cols_v);
-                    if let (Some(rd), Some(cd)) =
-                        (env.graph.max_diff(&r_var, rows_v), env.graph.max_diff(&c_var, cols_v))
+        // 4. 2D Row-Major Matrix Bounds Proof (`buf[row * cols + col]` or `idx = row * cols + col; buf[idx]`):
+        //    Works under `requires(shape_2d(buf, rows, cols))` OR `requires(len(buf) >= rows * cols)`
+        //    (including transitively via `len(out) == len(x) >= rows * cols`):
+        //    `0 <= row < rows && 0 <= col < cols && cols >= 1 => 0 <= row * cols + col < rows * cols <= len(buf)`!
+        if let Some((m_lhs, m_rhs, c_var)) = extract_2d_index_resolved(index, &env.expr_defs) {
+            let mut shape_candidates: Vec<(String, String)> = Vec::new();
+            if let Some((rv, cv)) = env.shapes_2d.get(buf) {
+                shape_candidates.push((rv.clone(), cv.clone()));
+            }
+            for (lhs, rhs, fac) in &env.graph.mul_ge {
+                if let MulFactor::Var(fv) = fac {
+                    if lhs == &len_node
+                        || env.graph.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
                     {
-                        let r_slack = -rd;
-                        let c_slack = -cd;
-                        if r_lo >= 0 && r_slack >= 1 && c_lo >= 0 && c_slack >= 1 && stride_lo >= 1 {
-                            self.rules.push(format!(
-                                "RULE BOUNDS_2D {buf} ROW_LO {r_lo} ROW_SLACK {r_slack} COL_LO {c_lo} COL_SLACK {c_slack} STRIDE_MIN {stride_lo}"
-                            ));
-                            let _ = writeln!(
-                                &mut self.smt2_buf,
-                                "; VC BOUNDS_2D {buf} at line {}\n(push 1) (declare-const _r Int) (declare-const _c Int) (assert (and (<= 0 _r) (< _r {rows_v}) (<= 0 _c) (< _c {cols_v}))) (assert (not (and (<= 0 (+ (* _r {cols_v}) _c)) (< (+ (* _r {cols_v}) _c) len_{buf})))) (check-sat) (pop 1)",
-                                span.line
-                            );
-                            return Ok(());
+                        shape_candidates.push((rhs.clone(), fv.clone()));
+                    }
+                }
+            }
+            for (lhs, rhs, fac, is_eq) in &env.graph.mul_le {
+                if *is_eq {
+                    if let MulFactor::Var(fv) = fac {
+                        if lhs == &len_node
+                            || env.graph.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
+                        {
+                            shape_candidates.push((rhs.clone(), fv.clone()));
+                            if fv != rhs {
+                                shape_candidates.push((fv.clone(), rhs.clone()));
+                            }
                         }
+                    }
+                }
+            }
+            let (c_lo, _) = env.graph.interval(&c_var);
+            for (rows_v, cols_v) in &shape_candidates {
+                let r_var = if m_rhs == *cols_v {
+                    &m_lhs
+                } else if m_lhs == *cols_v {
+                    &m_rhs
+                } else {
+                    continue;
+                };
+                let (r_lo, _) = env.graph.interval(r_var);
+                let (stride_lo, _) = env.graph.interval(cols_v);
+                if let (Some(rd), Some(cd)) =
+                    (env.graph.max_diff(r_var, rows_v), env.graph.max_diff(&c_var, cols_v))
+                {
+                    let r_slack = -rd;
+                    let c_slack = -cd;
+                    if r_lo >= 0 && r_slack >= 1 && c_lo >= 0 && c_slack >= 1 && stride_lo >= 1 {
+                        self.rules.push(format!(
+                            "RULE BOUNDS_2D {buf} ROW_LO {r_lo} ROW_SLACK {r_slack} COL_LO {c_lo} COL_SLACK {c_slack} STRIDE_MIN {stride_lo}"
+                        ));
+                        let _ = writeln!(
+                            &mut self.smt2_buf,
+                            "; VC BOUNDS_2D {buf} at line {}\n(push 1) (declare-const _r Int) (declare-const _c Int) (declare-const _rows Int) (declare-const _cols Int) (assert (and (>= _cols 1) (>= len_{buf} (* _rows _cols)) (<= 0 _r) (< _r _rows) (<= 0 _c) (< _c _cols))) (assert (not (and (<= 0 (+ (* _r _cols) _c)) (< (+ (* _r _cols) _c) len_{buf})))) (check-sat) (pop 1)",
+                            span.line
+                        );
+                        return Ok(());
                     }
                 }
             }
@@ -3707,13 +3841,25 @@ fn detect_pure_f64_sum_loop<'a>(
     Some((acc.as_str(), delta))
 }
 
-/// Matches `row * stride + col` (or `col + row * stride`) for 2D row-major matrix indexing.
-fn extract_2d_index(e: &Expr) -> Option<(String, String, String)> {
-    let Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } = e else {
+/// Matches `a * b + c` (or `c + a * b`) for 2D row-major matrix indexing, resolving pure `let`
+/// bindings (e.g., `idx = r * cols + c` or `row_off = r * cols; idx = row_off + c`) through `expr_defs`.
+fn extract_2d_index_resolved(
+    e: &Expr,
+    expr_defs: &HashMap<String, Expr>,
+) -> Option<(String, String, String)> {
+    let resolved = match e {
+        Expr::Var(v, _) => expr_defs.get(v).unwrap_or(e),
+        _ => e,
+    };
+    let Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } = resolved else {
         return None;
     };
     let match_mul = |m: &Expr| -> Option<(String, String)> {
-        if let Expr::BinOp { op: BinOp::Mul, lhs: a, rhs: b, .. } = m {
+        let m_res = match m {
+            Expr::Var(v, _) => expr_defs.get(v).unwrap_or(m),
+            _ => m,
+        };
+        if let Expr::BinOp { op: BinOp::Mul, lhs: a, rhs: b, .. } = m_res {
             if let (Expr::Var(u, _), Expr::Var(v, _)) = (a.as_ref(), b.as_ref()) {
                 return Some((u.clone(), v.clone()));
             }
@@ -4607,6 +4753,19 @@ fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String
                 }
             }
         }
+        for (lhs, rhs, fac) in &env.graph.mul_ge {
+            let fac_in = match fac {
+                MulFactor::Var(fv) => syms.contains(fv),
+                MulFactor::Const(_) => false,
+            };
+            if syms.contains(lhs) || syms.contains(rhs) || fac_in {
+                added |= syms.insert(lhs.clone());
+                added |= syms.insert(rhs.clone());
+                if let MulFactor::Var(fv) = fac {
+                    added |= syms.insert(fv.clone());
+                }
+            }
+        }
     }
 
     let mut full = String::new();
@@ -4650,6 +4809,16 @@ fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String
         if syms.contains(lhs) && syms.contains(rhs) {
             let op_s = if *is_eq { "=" } else { "<=" };
             asserts.insert(format!("(assert ({op_s} {lhs} (* {rhs} {fac_s})))"));
+        }
+    }
+    for (lhs, rhs, fac) in &env.graph.mul_ge {
+        let fac_s = match fac {
+            MulFactor::Var(fv) if syms.contains(fv) => fv.clone(),
+            MulFactor::Const(c) => smt_int(*c),
+            _ => continue,
+        };
+        if syms.contains(lhs) && syms.contains(rhs) {
+            asserts.insert(format!("(assert (>= {lhs} (* {rhs} {fac_s})))"));
         }
     }
     for a in &asserts {
