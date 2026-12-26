@@ -1357,7 +1357,11 @@ impl<'a> FnVerifier<'a> {
                         let _ = writeln!(&mut self.smt2_buf, "(assert ({smt_op} {a} (* {b} {f_s})))");
                     }
                     let comm = if let MulFactor::Var(ref fv) = fac {
-                        Some((a.clone(), fv.clone(), MulFactor::Var(b.clone()), is_eq))
+                        if fv != &b {
+                            Some((a.clone(), fv.clone(), MulFactor::Var(b.clone()), is_eq))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -1396,7 +1400,11 @@ impl<'a> FnVerifier<'a> {
                             let _ = writeln!(&mut self.smt2_buf, "(assert (>= {a} (* {b} {f_s})))");
                         }
                         let comm = if let MulFactor::Var(ref fv) = fac {
-                            Some((a.clone(), fv.clone(), MulFactor::Var(b.clone())))
+                            if fv != &b {
+                                Some((a.clone(), fv.clone(), MulFactor::Var(b.clone())))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
@@ -2516,7 +2524,16 @@ impl<'a> FnVerifier<'a> {
                             }
                         }
                         BinOp::Div => {
-                            match rfs {
+                            let effective_rfs = if rfs == F64Sign::Any && rt.is_int() && res_ty != Ty::F16 {
+                                match ri {
+                                    Some((lo, _)) if lo > 0 => F64Sign::StrictPos,
+                                    Some((_, hi)) if hi < 0 => F64Sign::StrictNeg,
+                                    _ => rfs,
+                                }
+                            } else {
+                                rfs
+                            };
+                            match effective_rfs {
                                 F64Sign::StrictPos => {
                                     self.rules.push("RULE DIV_NONZERO_F64 SIGN STRICT_POS".into());
                                     match lfs {

@@ -2641,10 +2641,19 @@ fn audit_expr(
                         }
                     }
                     "/" => {
+                        let effective_rfs = if rfs == FSign::Any && rt.is_int() && res_ty != VTy::F16 {
+                            match ri {
+                                Some((lo, _)) if lo > 0 => FSign::StrictPos,
+                                Some((_, hi)) if hi < 0 => FSign::StrictNeg,
+                                _ => rfs,
+                            }
+                        } else {
+                            rfs
+                        };
                         let rule = cur.pop("DIV_NONZERO_F64", line)?;
                         match rule {
                             CertRule::DivNonzeroF64 { sign: c_sign, line: rln } => {
-                                let ok = match (c_sign.as_str(), rfs) {
+                                let ok = match (c_sign.as_str(), effective_rfs) {
                                     ("STRICT_POS", FSign::StrictPos) => true,
                                     ("STRICT_NEG", FSign::StrictNeg) => true,
                                     _ => false,
@@ -2653,11 +2662,11 @@ fn audit_expr(
                                     return Err(err(
                                         *rln,
                                         format!(
-                                            "WITNESS_FABRICATED: DIV_NONZERO_F64 claims `{c_sign}` at PyVIR line {line}, but divisor sign is `{rfs:?}`"
+                                            "WITNESS_FABRICATED: DIV_NONZERO_F64 claims `{c_sign}` at PyVIR line {line}, but divisor sign is `{effective_rfs:?}`"
                                         ),
                                     ));
                                 }
-                                if rfs == FSign::StrictPos {
+                                if effective_rfs == FSign::StrictPos {
                                     match lfs {
                                         FSign::StrictPos => FSign::StrictPos,
                                         FSign::NonNeg => FSign::NonNeg,
