@@ -257,6 +257,8 @@ struct DiffGraph {
     sum_le: Vec<(String, String, String)>,
     /// Recorded multiplicative upper bounds `(lhs, rhs, factor, is_eq)` meaning `lhs <= rhs * factor` (or `==`).
     mul_le: Vec<(String, String, MulFactor, bool)>,
+    /// Recorded multiplicative lower bounds `(lhs, rhs, factor)` meaning `lhs >= rhs * factor`.
+    mul_ge: Vec<(String, String, MulFactor)>,
 }
 
 impl DiffGraph {
@@ -267,6 +269,7 @@ impl DiffGraph {
             dist: Vec::new(),
             sum_le: Vec::new(),
             mul_le: Vec::new(),
+            mul_ge: Vec::new(),
         };
         g.ensure_node("0");
         g
@@ -319,6 +322,9 @@ impl DiffGraph {
         self.dist[ui][ui] = 0;
         self.sum_le.retain(|(a, b, c)| a != u && b != u && c != u);
         self.mul_le.retain(|(a, b, f, _)| {
+            a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
+        });
+        self.mul_ge.retain(|(a, b, f)| {
             a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
         });
         self.add_lower(u, lo);
@@ -852,6 +858,29 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
+            for (lhs, rhs, fac) in env.graph.mul_ge.clone() {
+                let (r_lo, _) = env.graph.interval(&rhs);
+                match fac {
+                    MulFactor::Var(fv) => {
+                        let (f_lo, _) = env.graph.interval(&fv);
+                        if r_lo >= 0 && f_lo >= 0 {
+                            env.graph.add_lower(&lhs, r_lo.saturating_mul(f_lo));
+                        }
+                        if r_lo >= 1 && f_lo >= 1 {
+                            env.graph.add_diff(&rhs, &lhs, 0);
+                            env.graph.add_diff(&fv, &lhs, 0);
+                        }
+                    }
+                    MulFactor::Const(c) => {
+                        if r_lo >= 0 && c >= 0 {
+                            env.graph.add_lower(&lhs, r_lo.saturating_mul(c));
+                        }
+                        if c >= 1 && r_lo >= 1 {
+                            env.graph.add_diff(&rhs, &lhs, 0);
+                        }
+                    }
+                }
+            }
         }
 
         // 3. Anti-Gaming Spec-Vacuity Gate: check satisfiability & emit concrete witness!
@@ -925,6 +954,19 @@ impl<'a> FnVerifier<'a> {
                         if *is_eq {
                             witness.insert(lhs.clone(), new_r.saturating_mul(fv));
                         }
+                        changed = true;
+                    }
+                }
+            }
+            for (lhs, rhs, fac) in &env.graph.mul_ge {
+                let fv = match fac {
+                    MulFactor::Var(v) => witness.get(v).copied(),
+                    MulFactor::Const(c) => Some(*c),
+                };
+                if let (Some(&lv), Some(&rv), Some(fv)) = (witness.get(lhs), witness.get(rhs), fv) {
+                    let prod = rv.saturating_mul(fv);
+                    if lv < prod {
+                        witness.insert(lhs.clone(), prod);
                         changed = true;
                     }
                 }
@@ -1322,6 +1364,46 @@ impl<'a> FnVerifier<'a> {
                     env.graph.mul_le.push((a, b, fac, is_eq));
                     if let Some(c) = comm {
                         env.graph.mul_le.push(c);
+                    }
+                } else {
+                    // Multiplicative lower bounds: `A >= B * C` or flipped `B * C <= A`
+                    let mul_ge_pair = if let (Some(LinAtom::VarPlus(a, 0)), Some((b, fac))) =
+                        (extract_lin_atom(lhs), extract_mul_rhs(rhs))
+                    {
+                        if op == BinOp::Ge {
+                            Some((a, b, fac))
+                        } else {
+                            None
+                        }
+                    } else if let (Some((b, fac)), Some(LinAtom::VarPlus(a, 0))) =
+                        (extract_mul_rhs(lhs), extract_lin_atom(rhs))
+                    {
+                        if op == BinOp::Le {
+                            Some((a, b, fac))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((a, b, fac)) = mul_ge_pair {
+                        if record_for_cert {
+                            let f_s = match &fac {
+                                MulFactor::Var(v) => v.clone(),
+                                MulFactor::Const(c) => c.to_string(),
+                            };
+                            self.req_checks_for_cert.push(format!("{a}>={b}*{f_s}"));
+                            let _ = writeln!(&mut self.smt2_buf, "(assert (>= {a} (* {b} {f_s})))");
+                        }
+                        let comm = if let MulFactor::Var(ref fv) = fac {
+                            Some((a.clone(), fv.clone(), MulFactor::Var(b.clone())))
+                        } else {
+                            None
+                        };
+                        env.graph.mul_ge.push((a, b, fac));
+                        if let Some(c) = comm {
+                            env.graph.mul_ge.push(c);
+                        }
                     }
                 }
             }
@@ -4607,6 +4689,19 @@ fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String
                 }
             }
         }
+        for (lhs, rhs, fac) in &env.graph.mul_ge {
+            let fac_in = match fac {
+                MulFactor::Var(fv) => syms.contains(fv),
+                MulFactor::Const(_) => false,
+            };
+            if syms.contains(lhs) || syms.contains(rhs) || fac_in {
+                added |= syms.insert(lhs.clone());
+                added |= syms.insert(rhs.clone());
+                if let MulFactor::Var(fv) = fac {
+                    added |= syms.insert(fv.clone());
+                }
+            }
+        }
     }
 
     let mut full = String::new();
@@ -4650,6 +4745,16 @@ fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String
         if syms.contains(lhs) && syms.contains(rhs) {
             let op_s = if *is_eq { "=" } else { "<=" };
             asserts.insert(format!("(assert ({op_s} {lhs} (* {rhs} {fac_s})))"));
+        }
+    }
+    for (lhs, rhs, fac) in &env.graph.mul_ge {
+        let fac_s = match fac {
+            MulFactor::Var(fv) if syms.contains(fv) => fv.clone(),
+            MulFactor::Const(c) => smt_int(*c),
+            _ => continue,
+        };
+        if syms.contains(lhs) && syms.contains(rhs) {
+            asserts.insert(format!("(assert (>= {lhs} (* {rhs} {fac_s})))"));
         }
     }
     for a in &asserts {

@@ -103,6 +103,60 @@ pub fn detect_python_include() -> PathBuf {
     PathBuf::from("/usr/include/python3")
 }
 
+fn is_msvc_compiler(cc_bin: &str) -> bool {
+    Path::new(cc_bin)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("cl"))
+        .unwrap_or(false)
+}
+
+fn detect_python_libs_dir(python_include: &Path) -> Option<PathBuf> {
+    let libs = python_include.parent()?.join("libs");
+    if libs.is_dir() {
+        Some(libs)
+    } else {
+        None
+    }
+}
+
+fn invoke_msvc_shared_build(
+    cc_bin: &str,
+    python_include: &Path,
+    src_path: &Path,
+    extra_libs: &[&Path],
+    out_path: &Path,
+    strict_fp: bool,
+    backend_label: &str,
+) -> Result<(), String> {
+    let mut cmd = Command::new(cc_bin);
+    cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/LD"]);
+    if strict_fp {
+        cmd.args(["/fp:precise", "/fp:contract-"]);
+    }
+    cmd.arg(format!("/I{}", python_include.display()))
+        .arg(src_path);
+    for lib in extra_libs {
+        cmd.arg(lib);
+    }
+    cmd.arg(format!("/Fe:{}", out_path.display()));
+    if let Some(libs_dir) = detect_python_libs_dir(python_include) {
+        cmd.args(["/link", &format!("/LIBPATH:{}", libs_dir.display())]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+    if !out.status.success() {
+        let _ = fs::remove_file(out_path);
+        return Err(format!(
+            "{cc_bin} {backend_label} build failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// Locates `libnytro_runtime.a` via env var, sibling of the running executable (bundled wheel `_bin/`),
 /// or workspace `target/release/`.
 pub fn detect_runtime_lib() -> PathBuf {
@@ -333,44 +387,56 @@ pub fn compile_python_file_with_options(
             );
             fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
 
-            let mut cc_cmd = Command::new(&cc_bin);
-            cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
-            if strict_fp {
-                cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
-            }
-            if !portable_mode {
-                if cfg!(target_arch = "aarch64") {
-                    cc_cmd.arg("-mcpu=native");
-                } else if cfg!(target_arch = "x86_64") {
-                    cc_cmd.arg("-march=native");
-                }
-            }
-            if cfg!(target_os = "macos") {
-                let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
-                cc_cmd.args([
-                    "-undefined",
-                    "dynamic_lookup",
-                    "-Wl,-dead_strip",
-                    &export_sym,
-                ]);
+            if is_msvc_compiler(&cc_bin) {
+                invoke_msvc_shared_build(
+                    &cc_bin,
+                    python_include,
+                    &c_path,
+                    &[],
+                    &so_tmp,
+                    strict_fp,
+                    "C11",
+                )?;
             } else {
-                cc_cmd.args(["-Wl,--gc-sections"]);
-            }
-            cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
-            if !cfg!(target_os = "macos") {
-                cc_cmd.args(["-lpthread"]);
-            }
-            let cc_out = cc_cmd
-                .arg("-o")
-                .arg(&so_tmp)
-                .output()
-                .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
-            if !cc_out.status.success() {
-                let _ = fs::remove_file(&so_tmp);
-                return Err(format!(
-                    "{cc_bin} C11 build failed:\n{}",
-                    String::from_utf8_lossy(&cc_out.stderr)
-                ));
+                let mut cc_cmd = Command::new(&cc_bin);
+                cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+                if strict_fp {
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                }
+                if !portable_mode {
+                    if cfg!(target_arch = "aarch64") {
+                        cc_cmd.arg("-mcpu=native");
+                    } else if cfg!(target_arch = "x86_64") {
+                        cc_cmd.arg("-march=native");
+                    }
+                }
+                if cfg!(target_os = "macos") {
+                    let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
+                    cc_cmd.args([
+                        "-undefined",
+                        "dynamic_lookup",
+                        "-Wl,-dead_strip",
+                        &export_sym,
+                    ]);
+                } else {
+                    cc_cmd.args(["-Wl,--gc-sections"]);
+                }
+                cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
+                if !cfg!(target_os = "macos") {
+                    cc_cmd.args(["-lpthread"]);
+                }
+                let cc_out = cc_cmd
+                    .arg("-o")
+                    .arg(&so_tmp)
+                    .output()
+                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                if !cc_out.status.success() {
+                    let _ = fs::remove_file(&so_tmp);
+                    return Err(format!(
+                        "{cc_bin} C11 build failed:\n{}",
+                        String::from_utf8_lossy(&cc_out.stderr)
+                    ));
+                }
             }
             fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
         }
