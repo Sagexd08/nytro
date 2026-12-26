@@ -2500,7 +2500,15 @@ impl<'a> FnVerifier<'a> {
                     return Ok((Ty::Bool, None, F64Sign::Any));
                 }
                 if lt.is_float() || rt.is_float() {
-                    let res_ty = if lt == Ty::F64 || rt == Ty::F64 { Ty::F64 } else { Ty::F32 };
+                    let res_ty = if (matches!(lt, Ty::F32 | Ty::F16) && matches!(rhs.as_ref(), Expr::Float(..)))
+                        || (matches!(rt, Ty::F32 | Ty::F16) && matches!(lhs.as_ref(), Expr::Float(..)))
+                    {
+                        Ty::F32
+                    } else if lt == Ty::F64 || rt == Ty::F64 {
+                        Ty::F64
+                    } else {
+                        Ty::F32
+                    };
                     let sign = match op {
                         BinOp::Add => match (lfs, rfs) {
                             (F64Sign::StrictPos, F64Sign::NonNeg | F64Sign::StrictPos)
@@ -2836,7 +2844,15 @@ impl<'a> FnVerifier<'a> {
                         let (lt, li, lfs) = self.verify_expr(env, &args[0], *span)?;
                         let (rt, ri, rfs) = self.verify_expr(env, &args[1], *span)?;
                         if lt.is_float() || rt.is_float() {
-                            let ft = if lt == Ty::F64 || rt == Ty::F64 { Ty::F64 } else { Ty::F32 };
+                            let ft = if (matches!(lt, Ty::F32 | Ty::F16) && matches!(&args[1], Expr::Float(..)))
+                                || (matches!(rt, Ty::F32 | Ty::F16) && matches!(&args[0], Expr::Float(..)))
+                            {
+                                Ty::F32
+                            } else if lt == Ty::F64 || rt == Ty::F64 {
+                                Ty::F64
+                            } else {
+                                Ty::F32
+                            };
                             let fsign = if name == "max" {
                                 // IEEE-754 `fmax`/`maxNum`: max(x, c) >= c even if x is NaN!
                                 match (lfs, rfs) {

@@ -157,6 +157,13 @@ fn invoke_msvc_shared_build(
     cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/LD"]);
     if strict_fp {
         cmd.args(["/fp:precise", "/fp:contract-"]);
+    } else if cfg!(target_arch = "x86_64") {
+        let portable = env::var("NYTRO_PORTABLE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if !portable {
+            cmd.arg("/arch:AVX2");
+        }
     }
     cmd.arg(format!("/I{}", python_include.display()))
         .arg(src_path);
@@ -1028,6 +1035,8 @@ pub fn compile_native_library_with_options(
         st_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/c"]);
         if strict_fp {
             st_cmd.args(["/fp:precise", "/fp:contract-"]);
+        } else if !portable_mode && cfg!(target_arch = "x86_64") {
+            st_cmd.arg("/arch:AVX2");
         }
         let st_out = st_cmd
             .arg(format!("/I{}", out_dir.display()))
@@ -1062,6 +1071,8 @@ pub fn compile_native_library_with_options(
         dll_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/DNYTRO_BUILD_DLL", "/c"]);
         if strict_fp {
             dll_cmd.args(["/fp:precise", "/fp:contract-"]);
+        } else if !portable_mode && cfg!(target_arch = "x86_64") {
+            dll_cmd.arg("/arch:AVX2");
         }
         let dll_out = dll_cmd
             .arg(format!("/I{}", out_dir.display()))
