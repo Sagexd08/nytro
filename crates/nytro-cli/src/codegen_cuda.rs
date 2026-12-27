@@ -48,6 +48,10 @@ enum CudaKernelKind {
         b_buf: String,
         out_buf: String,
     },
+    RowSoftmax2D {
+        x_buf: String,
+        out_buf: String,
+    },
     Q4_0Gemv {
         w_buf: String,
         scales_buf: String,
@@ -357,6 +361,7 @@ pub fn emit_cuda_bundle(
             match &kind {
                 CudaKernelKind::RmsNorm2D { .. } => emit_ptx_rmsnorm_2d(&mut ptx, func),
                 CudaKernelKind::AddBias2D { .. } => emit_ptx_add_bias_2d(&mut ptx, func),
+                CudaKernelKind::RowSoftmax2D { .. } => emit_ptx_row_softmax_2d(&mut ptx, func),
                 CudaKernelKind::Q4_0Gemv { .. } => emit_ptx_q4_0_gemv(&mut ptx, func),
                 CudaKernelKind::Q4_0Gemm { .. } => emit_ptx_q4_0_gemm(&mut ptx, func),
                 CudaKernelKind::Q4_0GateUpSwigluGemv { .. } => {
@@ -478,6 +483,17 @@ fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
             x_buf: p[0].name.clone(),
             b_buf: p[1].name.clone(),
             out_buf: p[2].name.clone(),
+        });
+    }
+    // 2b. row_softmax_2d_f32
+    if p.len() == 2
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name.contains("softmax")
+    {
+        return Some(CudaKernelKind::RowSoftmax2D {
+            x_buf: p[0].name.clone(),
+            out_buf: p[1].name.clone(),
         });
     }
     // 3. q4_0_gemv_f32
@@ -1779,11 +1795,11 @@ fn emit_ptx_rmsnorm_2d(out: &mut String, func: &Function) {
          \x20   .param .u64 p_rows,\n\
          \x20   .param .u64 p_cols\n\
          ) {{\n\
-         \x20   .shared .align 4 .f32 smem[4];\n\
-         \x20   .reg .pred %p<5>;\n\
+         \x20   .shared .align 4 .f32 smem[8];\n\
+         \x20   .reg .pred %p<8>;\n\
          \x20   .reg .b32 %r<8>;\n\
-         \x20   .reg .b64 %rd<14>;\n\
-         \x20   .reg .f32 %f<16>;\n\
+         \x20   .reg .b64 %rd<18>;\n\
+         \x20   .reg .f32 %f<32>;\n\
          \x20   ld.param.u64 %rd1, [p_x];\n\
          \x20   ld.param.u64 %rd2, [p_w];\n\
          \x20   ld.param.u64 %rd3, [p_out];\n\
@@ -1794,6 +1810,14 @@ fn emit_ptx_rmsnorm_2d(out: &mut String, func: &Function) {
          \x20   cvt.u64.u32 %rd6, %r1;\n\
          \x20   setp.ge.u64 %p1, %rd6, %rd4;\n\
          \x20   @%p1 bra L_RMS_DONE;\n\
+         \x20   setp.eq.u64 %p1, %rd5, 0;\n\
+         \x20   @%p1 bra L_RMS_DONE;\n\
+         \x20   or.b64 %rd14, %rd1, %rd2;\n\
+         \x20   or.b64 %rd14, %rd14, %rd3;\n\
+         \x20   and.b64 %rd14, %rd14, 15;\n\
+         \x20   and.b64 %rd15, %rd5, 3;\n\
+         \x20   or.b64 %rd14, %rd14, %rd15;\n\
+         \x20   setp.eq.u64 %p5, %rd14, 0;\n\
          \x20   mul.lo.u64 %rd7, %rd6, %rd5;\n\
          \x20   shl.b64 %rd7, %rd7, 2;\n\
          \x20   add.u64 %rd1, %rd1, %rd7;\n\
@@ -1801,6 +1825,29 @@ fn emit_ptx_rmsnorm_2d(out: &mut String, func: &Function) {
          \x20   mov.u32 %r2, %tid.x;\n\
          \x20   cvt.u64.u32 %rd8, %r2;\n\
          \x20   mov.f32 %f2, 0f00000000;\n\
+         \x20   @!%p5 bra L_RMS_SUM;\n\
+         \x20   shr.u64 %rd16, %rd5, 2;\n\
+         \x20   mov.f32 %f16, 0f00000000;\n\
+         \x20   mov.f32 %f17, 0f00000000;\n\
+         \x20   mov.f32 %f18, 0f00000000;\n\
+         \x20   mov.f32 %f19, 0f00000000;\n\
+         L_RMS_V4_SUM:\n\
+         \x20   setp.ge.u64 %p2, %rd8, %rd16;\n\
+         \x20   @%p2 bra L_RMS_V4_SUM_END;\n\
+         \x20   shl.b64 %rd9, %rd8, 4;\n\
+         \x20   add.u64 %rd10, %rd1, %rd9;\n\
+         \x20   ld.global.v4.f32 {{%f20, %f21, %f22, %f23}}, [%rd10];\n\
+         \x20   fma.rn.f32 %f16, %f20, %f20, %f16;\n\
+         \x20   fma.rn.f32 %f17, %f21, %f21, %f17;\n\
+         \x20   fma.rn.f32 %f18, %f22, %f22, %f18;\n\
+         \x20   fma.rn.f32 %f19, %f23, %f23, %f19;\n\
+         \x20   add.u64 %rd8, %rd8, 256;\n\
+         \x20   bra L_RMS_V4_SUM;\n\
+         L_RMS_V4_SUM_END:\n\
+         \x20   add.f32 %f16, %f16, %f17;\n\
+         \x20   add.f32 %f18, %f18, %f19;\n\
+         \x20   add.f32 %f2, %f16, %f18;\n\
+         \x20   bra L_RMS_REDUCE;\n\
          L_RMS_SUM:\n\
          \x20   setp.ge.u64 %p2, %rd8, %rd5;\n\
          \x20   @%p2 bra L_RMS_REDUCE;\n\
@@ -1808,7 +1855,7 @@ fn emit_ptx_rmsnorm_2d(out: &mut String, func: &Function) {
          \x20   add.u64 %rd10, %rd1, %rd9;\n\
          \x20   ld.global.f32 %f3, [%rd10];\n\
          \x20   fma.rn.f32 %f2, %f3, %f3, %f2;\n\
-         \x20   add.u64 %rd8, %rd8, 128;\n\
+         \x20   add.u64 %rd8, %rd8, 256;\n\
          \x20   bra L_RMS_SUM;\n\
          L_RMS_REDUCE:\n\
          \x20   shfl.sync.bfly.b32 %f4, %f2, 16, 31, 0xffffffff; add.f32 %f2, %f2, %f4;\n\
@@ -1831,14 +1878,39 @@ fn emit_ptx_rmsnorm_2d(out: &mut String, func: &Function) {
          \x20   ld.shared.f32 %f12, [smem+4];\n\
          \x20   ld.shared.f32 %f13, [smem+8];\n\
          \x20   ld.shared.f32 %f14, [smem+12];\n\
+         \x20   ld.shared.f32 %f24, [smem+16];\n\
+         \x20   ld.shared.f32 %f25, [smem+20];\n\
+         \x20   ld.shared.f32 %f26, [smem+24];\n\
+         \x20   ld.shared.f32 %f27, [smem+28];\n\
          \x20   add.f32 %f11, %f11, %f12;\n\
          \x20   add.f32 %f13, %f13, %f14;\n\
-         \x20   add.f32 %f2, %f11, %f13;\n\
+         \x20   add.f32 %f24, %f24, %f25;\n\
+         \x20   add.f32 %f26, %f26, %f27;\n\
+         \x20   add.f32 %f11, %f11, %f13;\n\
+         \x20   add.f32 %f24, %f24, %f26;\n\
+         \x20   add.f32 %f2, %f11, %f24;\n\
          \x20   cvt.rn.f32.u64 %f5, %rd5;\n\
          \x20   div.rn.f32 %f6, %f2, %f5;\n\
          \x20   add.f32 %f6, %f6, %f1;\n\
          \x20   rsqrt.approx.f32 %f7, %f6;\n\
          \x20   cvt.u64.u32 %rd8, %r2;\n\
+         \x20   @!%p5 bra L_RMS_WRITE;\n\
+         L_RMS_V4_WRITE:\n\
+         \x20   setp.ge.u64 %p3, %rd8, %rd16;\n\
+         \x20   @%p3 bra L_RMS_DONE;\n\
+         \x20   shl.b64 %rd9, %rd8, 4;\n\
+         \x20   add.u64 %rd10, %rd1, %rd9;\n\
+         \x20   ld.global.v4.f32 {{%f20, %f21, %f22, %f23}}, [%rd10];\n\
+         \x20   add.u64 %rd11, %rd2, %rd9;\n\
+         \x20   ld.global.v4.f32 {{%f24, %f25, %f26, %f27}}, [%rd11];\n\
+         \x20   mul.f32 %f20, %f20, %f7; mul.f32 %f20, %f20, %f24;\n\
+         \x20   mul.f32 %f21, %f21, %f7; mul.f32 %f21, %f21, %f25;\n\
+         \x20   mul.f32 %f22, %f22, %f7; mul.f32 %f22, %f22, %f26;\n\
+         \x20   mul.f32 %f23, %f23, %f7; mul.f32 %f23, %f23, %f27;\n\
+         \x20   add.u64 %rd10, %rd3, %rd9;\n\
+         \x20   st.global.v4.f32 [%rd10], {{%f20, %f21, %f22, %f23}};\n\
+         \x20   add.u64 %rd8, %rd8, 256;\n\
+         \x20   bra L_RMS_V4_WRITE;\n\
          L_RMS_WRITE:\n\
          \x20   setp.ge.u64 %p3, %rd8, %rd5;\n\
          \x20   @%p3 bra L_RMS_DONE;\n\
@@ -1851,7 +1923,7 @@ fn emit_ptx_rmsnorm_2d(out: &mut String, func: &Function) {
          \x20   mul.f32 %f10, %f10, %f9;\n\
          \x20   add.u64 %rd10, %rd3, %rd9;\n\
          \x20   st.global.f32 [%rd10], %f10;\n\
-         \x20   add.u64 %rd8, %rd8, 128;\n\
+         \x20   add.u64 %rd8, %rd8, 256;\n\
          \x20   bra L_RMS_WRITE;\n\
          L_RMS_DONE:\n\
          \x20   ret;\n\
@@ -1903,6 +1975,209 @@ fn emit_ptx_add_bias_2d(out: &mut String, func: &Function) {
          \x20   ret;\n\
          }}\n"
     );
+}
+
+/// Emits 2D PTX 8.0 (`sm_80`) 256-thread 8-warp online row softmax (`out[r, c] = softmax(x[r, :])[c]`).
+fn emit_ptx_row_softmax_2d(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let mut body = String::new();
+    let _ = writeln!(
+        &mut body,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_rows,\n\
+         \x20   .param .u64 p_cols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem_m[8];\n\
+         \x20   .shared .align 4 .f32 smem_d[8];\n\
+         \x20   .reg .pred %p<8>;\n\
+         \x20   .reg .b32 %r<8>;\n\
+         \x20   .reg .b64 %rd<18>;\n\
+         \x20   .reg .f32 %f<32>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_out];\n\
+         \x20   ld.param.u64 %rd3, [p_rows];\n\
+         \x20   ld.param.u64 %rd4, [p_cols];\n\
+         \x20   mov.u32 %r1, %ctaid.x;\n\
+         \x20   cvt.u64.u32 %rd5, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd5, %rd3;\n\
+         \x20   @%p1 bra L_SM_DONE;\n\
+         \x20   setp.eq.u64 %p1, %rd4, 0;\n\
+         \x20   @%p1 bra L_SM_DONE;\n\
+         \x20   or.b64 %rd14, %rd1, %rd2;\n\
+         \x20   and.b64 %rd14, %rd14, 15;\n\
+         \x20   and.b64 %rd15, %rd4, 3;\n\
+         \x20   or.b64 %rd14, %rd14, %rd15;\n\
+         \x20   setp.eq.u64 %p5, %rd14, 0;\n\
+         \x20   mul.lo.u64 %rd6, %rd5, %rd4;\n\
+         \x20   shl.b64 %rd6, %rd6, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd6;\n\
+         \x20   add.u64 %rd2, %rd2, %rd6;\n\
+         \x20   mov.u32 %r2, %tid.x;\n\
+         \x20   cvt.u64.u32 %rd7, %r2;\n\
+         \x20   mov.f32 %f1, 0fFF800000;\n\
+         \x20   mov.f32 %f2, 0f00000000;\n\
+         \x20   @!%p5 bra L_SM_SUM;\n\
+         \x20   shr.u64 %rd16, %rd4, 2;\n\
+         L_SM_V4_SUM:\n\
+         \x20   setp.ge.u64 %p2, %rd7, %rd16;\n\
+         \x20   @%p2 bra L_SM_REDUCE;\n\
+         \x20   shl.b64 %rd8, %rd7, 4;\n\
+         \x20   add.u64 %rd9, %rd1, %rd8;\n\
+         \x20   ld.global.v4.f32 {{%f20, %f21, %f22, %f23}}, [%rd9];\n\
+         \x20   max.f32 %f24, %f20, %f21;\n\
+         \x20   max.f32 %f25, %f22, %f23;\n\
+         \x20   max.f32 %f24, %f24, %f25;\n\
+         \x20   max.f32 %f25, %f1, %f24;\n\
+         \x20   setp.eq.f32 %p7, %f1, %f25;\n\
+         \x20   sub.f32 %f26, %f1, %f25;\n\
+         \x20   selp.f32 %f26, 0f00000000, %f26, %p7;\n\
+         \x20   mul.f32 %f26, %f26, 0f3FB8AA3B;\n\
+         \x20   ex2.approx.f32 %f26, %f26;\n\
+         \x20   setp.eq.f32 %p6, %f2, 0f00000000;\n\
+         \x20   mul.f32 %f2, %f2, %f26;\n\
+         \x20   selp.f32 %f2, 0f00000000, %f2, %p6;\n\
+         \x20   setp.eq.f32 %p7, %f20, %f25; sub.f32 %f20, %f20, %f25; selp.f32 %f20, 0f00000000, %f20, %p7; mul.f32 %f20, %f20, 0f3FB8AA3B; ex2.approx.f32 %f20, %f20;\n\
+         \x20   setp.eq.f32 %p7, %f21, %f25; sub.f32 %f21, %f21, %f25; selp.f32 %f21, 0f00000000, %f21, %p7; mul.f32 %f21, %f21, 0f3FB8AA3B; ex2.approx.f32 %f21, %f21;\n\
+         \x20   setp.eq.f32 %p7, %f22, %f25; sub.f32 %f22, %f22, %f25; selp.f32 %f22, 0f00000000, %f22, %p7; mul.f32 %f22, %f22, 0f3FB8AA3B; ex2.approx.f32 %f22, %f22;\n\
+         \x20   setp.eq.f32 %p7, %f23, %f25; sub.f32 %f23, %f23, %f25; selp.f32 %f23, 0f00000000, %f23, %p7; mul.f32 %f23, %f23, 0f3FB8AA3B; ex2.approx.f32 %f23, %f23;\n\
+         \x20   add.f32 %f20, %f20, %f21;\n\
+         \x20   add.f32 %f22, %f22, %f23;\n\
+         \x20   add.f32 %f20, %f20, %f22;\n\
+         \x20   setp.eq.f32 %p6, %f25, 0fFF800000;\n\
+         \x20   selp.f32 %f20, 0f00000000, %f20, %p6;\n\
+         \x20   add.f32 %f2, %f2, %f20;\n\
+         \x20   mov.f32 %f1, %f25;\n\
+         \x20   add.u64 %rd7, %rd7, 256;\n\
+         \x20   bra L_SM_V4_SUM;\n\
+         L_SM_SUM:\n\
+         \x20   setp.ge.u64 %p2, %rd7, %rd4;\n\
+         \x20   @%p2 bra L_SM_REDUCE;\n\
+         \x20   shl.b64 %rd8, %rd7, 2;\n\
+         \x20   add.u64 %rd9, %rd1, %rd8;\n\
+         \x20   ld.global.f32 %f20, [%rd9];\n\
+         \x20   max.f32 %f25, %f1, %f20;\n\
+         \x20   setp.eq.f32 %p7, %f1, %f25;\n\
+         \x20   sub.f32 %f26, %f1, %f25;\n\
+         \x20   selp.f32 %f26, 0f00000000, %f26, %p7;\n\
+         \x20   mul.f32 %f26, %f26, 0f3FB8AA3B;\n\
+         \x20   ex2.approx.f32 %f26, %f26;\n\
+         \x20   setp.eq.f32 %p6, %f2, 0f00000000;\n\
+         \x20   mul.f32 %f2, %f2, %f26;\n\
+         \x20   selp.f32 %f2, 0f00000000, %f2, %p6;\n\
+         \x20   setp.eq.f32 %p7, %f20, %f25;\n\
+         \x20   sub.f32 %f20, %f20, %f25;\n\
+         \x20   selp.f32 %f20, 0f00000000, %f20, %p7;\n\
+         \x20   mul.f32 %f20, %f20, 0f3FB8AA3B;\n\
+         \x20   ex2.approx.f32 %f20, %f20;\n\
+         \x20   setp.eq.f32 %p6, %f25, 0fFF800000;\n\
+         \x20   selp.f32 %f20, 0f00000000, %f20, %p6;\n\
+         \x20   add.f32 %f2, %f2, %f20;\n\
+         \x20   mov.f32 %f1, %f25;\n\
+         \x20   add.u64 %rd7, %rd7, 256;\n\
+         \x20   bra L_SM_SUM;\n\
+         L_SM_REDUCE:"
+    );
+    for off in [16u32, 8, 4, 2, 1] {
+        let _ = writeln!(
+            &mut body,
+            "    shfl.sync.bfly.b32 %f8, %f1, {off}, 31, 0xffffffff;\n\
+             \x20   shfl.sync.bfly.b32 %f9, %f2, {off}, 31, 0xffffffff;\n\
+             \x20   max.f32 %f10, %f1, %f8;\n\
+             \x20   setp.eq.f32 %p7, %f1, %f10; sub.f32 %f11, %f1, %f10; selp.f32 %f11, 0f00000000, %f11, %p7; mul.f32 %f11, %f11, 0f3FB8AA3B; ex2.approx.f32 %f11, %f11;\n\
+             \x20   setp.eq.f32 %p6, %f2, 0f00000000; mul.f32 %f11, %f2, %f11; selp.f32 %f11, 0f00000000, %f11, %p6;\n\
+             \x20   setp.eq.f32 %p7, %f8, %f10; sub.f32 %f12, %f8, %f10; selp.f32 %f12, 0f00000000, %f12, %p7; mul.f32 %f12, %f12, 0f3FB8AA3B; ex2.approx.f32 %f12, %f12;\n\
+             \x20   setp.eq.f32 %p6, %f9, 0f00000000; mul.f32 %f12, %f9, %f12; selp.f32 %f12, 0f00000000, %f12, %p6;\n\
+             \x20   add.f32 %f2, %f11, %f12;\n\
+             \x20   mov.f32 %f1, %f10;"
+        );
+    }
+    let _ = writeln!(
+        &mut body,
+        "    and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p4, %r3, 0;\n\
+         \x20   @%p4 bra L_SM_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd12, %r4;\n\
+         \x20   shl.b64 %rd12, %rd12, 2;\n\
+         \x20   mov.u64 %rd13, smem_m; add.u64 %rd13, %rd13, %rd12; st.shared.f32 [%rd13], %f1;\n\
+         \x20   mov.u64 %rd13, smem_d; add.u64 %rd13, %rd13, %rd12; st.shared.f32 [%rd13], %f2;\n\
+         L_SM_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   ld.shared.f32 %f16, [smem_m];\n\
+         \x20   ld.shared.f32 %f17, [smem_m+4];\n\
+         \x20   ld.shared.f32 %f18, [smem_m+8];\n\
+         \x20   ld.shared.f32 %f19, [smem_m+12];\n\
+         \x20   ld.shared.f32 %f20, [smem_m+16];\n\
+         \x20   ld.shared.f32 %f21, [smem_m+20];\n\
+         \x20   ld.shared.f32 %f22, [smem_m+24];\n\
+         \x20   ld.shared.f32 %f23, [smem_m+28];\n\
+         \x20   max.f32 %f10, %f16, %f17;\n\
+         \x20   max.f32 %f11, %f18, %f19;\n\
+         \x20   max.f32 %f12, %f20, %f21;\n\
+         \x20   max.f32 %f13, %f22, %f23;\n\
+         \x20   max.f32 %f10, %f10, %f11;\n\
+         \x20   max.f32 %f12, %f12, %f13;\n\
+         \x20   max.f32 %f1, %f10, %f12;\n\
+         \x20   ld.shared.f32 %f24, [smem_d];\n\
+         \x20   ld.shared.f32 %f25, [smem_d+4];\n\
+         \x20   ld.shared.f32 %f26, [smem_d+8];\n\
+         \x20   ld.shared.f32 %f27, [smem_d+12];\n\
+         \x20   ld.shared.f32 %f28, [smem_d+16];\n\
+         \x20   ld.shared.f32 %f29, [smem_d+20];\n\
+         \x20   ld.shared.f32 %f30, [smem_d+24];\n\
+         \x20   ld.shared.f32 %f31, [smem_d+28];\n\
+         \x20   mov.f32 %f2, 0f00000000;"
+    );
+    for w in 0..8 {
+        let mf = 16 + w;
+        let df = 24 + w;
+        let _ = writeln!(
+            &mut body,
+            "    setp.eq.f32 %p7, %f{mf}, %f1; sub.f32 %f10, %f{mf}, %f1; selp.f32 %f10, 0f00000000, %f10, %p7; mul.f32 %f10, %f10, 0f3FB8AA3B; ex2.approx.f32 %f10, %f10;\n\
+             \x20   setp.eq.f32 %p6, %f{df}, 0f00000000; mul.f32 %f10, %f{df}, %f10; selp.f32 %f10, 0f00000000, %f10, %p6;\n\
+             \x20   add.f32 %f2, %f2, %f10;"
+        );
+    }
+    let _ = writeln!(
+        &mut body,
+        "    div.rn.f32 %f3, 0f3F800000, %f2;\n\
+         \x20   setp.eq.f32 %p6, %f2, 0f00000000;\n\
+         \x20   selp.f32 %f3, 0f00000000, %f3, %p6;\n\
+         \x20   setp.eq.f32 %p6, %f1, 0fFF800000;\n\
+         \x20   cvt.u64.u32 %rd7, %r2;\n\
+         \x20   @!%p5 bra L_SM_WRITE;\n\
+         L_SM_V4_WRITE:\n\
+         \x20   setp.ge.u64 %p3, %rd7, %rd16;\n\
+         \x20   @%p3 bra L_SM_DONE;\n\
+         \x20   shl.b64 %rd8, %rd7, 4;\n\
+         \x20   add.u64 %rd9, %rd1, %rd8;\n\
+         \x20   ld.global.v4.f32 {{%f20, %f21, %f22, %f23}}, [%rd9];\n\
+         \x20   setp.eq.f32 %p7, %f20, %f1; sub.f32 %f20, %f20, %f1; selp.f32 %f20, 0f00000000, %f20, %p7; mul.f32 %f20, %f20, 0f3FB8AA3B; ex2.approx.f32 %f20, %f20; mul.f32 %f20, %f20, %f3; selp.f32 %f20, 0f00000000, %f20, %p6;\n\
+         \x20   setp.eq.f32 %p7, %f21, %f1; sub.f32 %f21, %f21, %f1; selp.f32 %f21, 0f00000000, %f21, %p7; mul.f32 %f21, %f21, 0f3FB8AA3B; ex2.approx.f32 %f21, %f21; mul.f32 %f21, %f21, %f3; selp.f32 %f21, 0f00000000, %f21, %p6;\n\
+         \x20   setp.eq.f32 %p7, %f22, %f1; sub.f32 %f22, %f22, %f1; selp.f32 %f22, 0f00000000, %f22, %p7; mul.f32 %f22, %f22, 0f3FB8AA3B; ex2.approx.f32 %f22, %f22; mul.f32 %f22, %f22, %f3; selp.f32 %f22, 0f00000000, %f22, %p6;\n\
+         \x20   setp.eq.f32 %p7, %f23, %f1; sub.f32 %f23, %f23, %f1; selp.f32 %f23, 0f00000000, %f23, %p7; mul.f32 %f23, %f23, 0f3FB8AA3B; ex2.approx.f32 %f23, %f23; mul.f32 %f23, %f23, %f3; selp.f32 %f23, 0f00000000, %f23, %p6;\n\
+         \x20   add.u64 %rd9, %rd2, %rd8;\n\
+         \x20   st.global.v4.f32 [%rd9], {{%f20, %f21, %f22, %f23}};\n\
+         \x20   add.u64 %rd7, %rd7, 256;\n\
+         \x20   bra L_SM_V4_WRITE;\n\
+         L_SM_WRITE:\n\
+         \x20   setp.ge.u64 %p3, %rd7, %rd4;\n\
+         \x20   @%p3 bra L_SM_DONE;\n\
+         \x20   shl.b64 %rd8, %rd7, 2;\n\
+         \x20   add.u64 %rd9, %rd1, %rd8;\n\
+         \x20   ld.global.f32 %f20, [%rd9];\n\
+         \x20   setp.eq.f32 %p7, %f20, %f1; sub.f32 %f20, %f20, %f1; selp.f32 %f20, 0f00000000, %f20, %p7; mul.f32 %f20, %f20, 0f3FB8AA3B; ex2.approx.f32 %f20, %f20; mul.f32 %f20, %f20, %f3; selp.f32 %f20, 0f00000000, %f20, %p6;\n\
+         \x20   add.u64 %rd9, %rd2, %rd8;\n\
+         \x20   st.global.f32 [%rd9], %f20;\n\
+         \x20   add.u64 %rd7, %rd7, 256;\n\
+         \x20   bra L_SM_WRITE;\n\
+         L_SM_DONE:\n\
+         \x20   ret;\n\
+         }}"
+    );
+    let _ = writeln!(out, "{body}");
 }
 
 /// Reusable PTX body snippet: unpack 1 `u32` (8 x q4_0 nibbles in `%r_w`), multiply-add with
@@ -5734,6 +6009,11 @@ fn emit_cuda_c_runtime(
         let _ = writeln!(&mut out, "static {ret} nytro_fn_{}({sig}) {{", func.name);
         match kind_opt {
             Some(CudaKernelKind::RmsNorm2D { x_buf, w_buf, out_buf, eps_var }) => {
+                let ret_stmt = if is_void_ret {
+                    "return;".to_string()
+                } else {
+                    format!("return ({ret})_r64;")
+                };
                 let _ = writeln!(
                     &mut out,
                     "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {x_buf}_cols > 0) {{\n\
@@ -5747,11 +6027,11 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
                      \x20           uint64_t _r64 = (uint64_t){x_buf}_rows, _c64 = (uint64_t){x_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dw, &_do, &{eps_var}, &_r64, &_c64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dw && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw);\n\
-                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_r64; }}\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; {ret_stmt} }}\n\
                      \x20       }}\n\
                      \x20   }}",
                     func.name
@@ -5777,6 +6057,33 @@ fn emit_cuda_c_runtime(
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_db, _pb);\n\
                      \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_r64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::RowSoftmax2D { x_buf, out_buf }) => {
+                let ret_stmt = if is_void_ret {
+                    "return;".to_string()
+                } else {
+                    format!("return ({ret})_r64;")
+                };
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {x_buf}_cols > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           int _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
+                     \x20           uint64_t _r64 = (uint64_t){x_buf}_rows, _c64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_do, &_r64, &_c64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; {ret_stmt} }}\n\
                      \x20       }}\n\
                      \x20   }}",
                     func.name
