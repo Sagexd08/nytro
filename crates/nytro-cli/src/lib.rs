@@ -224,7 +224,7 @@ fn invoke_msvc_shared_build(
     let mut cmd = Command::new(cc_bin);
     cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/LD"]);
     if strict_fp {
-        cmd.args(["/fp:precise", "/fp:contract-"]);
+        cmd.args(["/fp:precise", "/fp:contract-", "/DNYTRO_STRICT_FP"]);
     } else if !portable_mode && msvc_supports_avx2() {
         cmd.arg("/arch:AVX2");
     }
@@ -494,7 +494,7 @@ pub fn compile_python_file_with_options(
                 let mut cc_cmd = Command::new(&cc_bin);
                 cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
                 if strict_fp {
-                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
                 }
                 if !portable_mode {
                     if cfg!(target_arch = "aarch64") {
@@ -682,7 +682,7 @@ pub fn compile_python_file_with_options(
                 }
                 cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
                 if strict_fp {
-                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
                 }
                 if !portable_mode {
                     if cfg!(target_arch = "aarch64") {
@@ -765,7 +765,7 @@ pub fn compile_python_file_with_options(
                 let mut cc_cmd = Command::new(&cc_bin);
                 cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
                 if strict_fp {
-                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
                 }
                 if !portable_mode {
                     if cfg!(target_arch = "aarch64") {
@@ -1092,7 +1092,7 @@ pub fn compile_native_library_with_options(
         let mut st_cmd = Command::new(&cl_bin);
         st_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/c"]);
         if strict_fp {
-            st_cmd.args(["/fp:precise", "/fp:contract-"]);
+            st_cmd.args(["/fp:precise", "/fp:contract-", "/DNYTRO_STRICT_FP"]);
         } else if !portable_mode && msvc_supports_avx2() {
             st_cmd.arg("/arch:AVX2");
         }
@@ -1128,7 +1128,7 @@ pub fn compile_native_library_with_options(
         let mut dll_cmd = Command::new(&cl_bin);
         dll_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/DNYTRO_BUILD_DLL", "/c"]);
         if strict_fp {
-            dll_cmd.args(["/fp:precise", "/fp:contract-"]);
+            dll_cmd.args(["/fp:precise", "/fp:contract-", "/DNYTRO_STRICT_FP"]);
         } else if !portable_mode && msvc_supports_avx2() {
             dll_cmd.arg("/arch:AVX2");
         }
@@ -1196,7 +1196,7 @@ pub fn compile_native_library_with_options(
         }
         obj_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-c"]);
         if strict_fp {
-            obj_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+            obj_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
         }
         if !portable_mode {
             if cfg!(target_arch = "aarch64") {
