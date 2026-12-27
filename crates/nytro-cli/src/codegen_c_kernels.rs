@@ -170,6 +170,7 @@ pub fn emit_c_kernels_module_with_prefix(
          static inline __m256 pyr_avx2_expf(__m256 x) {{\n\
              const __m256 _lo = _mm256_set1_ps(-103.97208f);\n\
              const __m256 _hi = _mm256_set1_ps(88.72283905f);\n\
+             const __m256 _sub_lo = _mm256_set1_ps(-87.33654475f);\n\
              const __m256 _under = _mm256_cmp_ps(x, _lo, _CMP_LE_OQ);\n\
              const __m256 _xc = _mm256_blendv_ps(_mm256_max_ps(_lo, _mm256_min_ps(_hi, x)), _mm256_setzero_ps(), _under);\n\
              const __m256 _k = _mm256_round_ps(_mm256_mul_ps(_xc, _mm256_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);\n\
@@ -184,12 +185,40 @@ pub fn emit_c_kernels_module_with_prefix(
              _p = _mm256_fmadd_ps(_p, _r, _mm256_set1_ps(1.0f));\n\
              _p = _mm256_fmadd_ps(_p, _r, _mm256_set1_ps(1.0f));\n\
              const __m256i _ki = _mm256_cvtps_epi32(_k);\n\
-             const __m256i _k1 = _mm256_srai_epi32(_ki, 1);\n\
-             const __m256i _k2 = _mm256_sub_epi32(_ki, _k1);\n\
              const __m256i _bias = _mm256_set1_epi32(127);\n\
-             const __m256 _p1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k1, _bias), 23));\n\
-             const __m256 _p2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k2, _bias), 23));\n\
-             __m256 _res = _mm256_mul_ps(_mm256_mul_ps(_p, _p1), _p2);\n\
+             const __m256 _sub_m = _mm256_andnot_ps(_under, _mm256_cmp_ps(_xc, _sub_lo, _CMP_LT_OQ));\n\
+             __m256 _res;\n\
+             if (_mm256_movemask_ps(_sub_m) == 0) {{\n\
+                 const __m256i _k1 = _mm256_srai_epi32(_ki, 1);\n\
+                 const __m256i _k2 = _mm256_sub_epi32(_ki, _k1);\n\
+                 const __m256 _p1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k1, _bias), 23));\n\
+                 const __m256 _p2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k2, _bias), 23));\n\
+                 _res = _mm256_mul_ps(_mm256_mul_ps(_p, _p1), _p2);\n\
+             }} else {{\n\
+                 const __m256i _ki_n = _mm256_max_epi32(_ki, _mm256_set1_epi32(-126));\n\
+                 const __m256i _k1 = _mm256_srai_epi32(_ki_n, 1);\n\
+                 const __m256i _k2 = _mm256_sub_epi32(_ki_n, _k1);\n\
+                 const __m256 _p1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k1, _bias), 23));\n\
+                 const __m256 _p2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k2, _bias), 23));\n\
+                 const __m256 _p_norm = _mm256_blendv_ps(_p, _mm256_set1_ps(1.0f), _sub_m);\n\
+                 const __m256 _res_norm = _mm256_mul_ps(_mm256_mul_ps(_p_norm, _p1), _p2);\n\\
+                 const __m256i _ki_sub = _mm256_min_epi32(_ki, _mm256_setzero_si256());\n\
+                 const __m256i _kis = _mm256_add_epi32(_ki_sub, _mm256_set1_epi32(24));\n\
+                 const __m256i _k1s = _mm256_srai_epi32(_kis, 1);\n\
+                 const __m256i _k2s = _mm256_sub_epi32(_kis, _k1s);\n\
+                 const __m256 _p1s = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k1s, _bias), 23));\n\
+                 const __m256 _p2s = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k2s, _bias), 23));\n\
+                 const __m256 _sc = _mm256_mul_ps(_mm256_mul_ps(_p, _p1s), _p2s);\n\
+                 const __m256i _sb = _mm256_castps_si256(_sc);\n\
+                 const __m256i _se = _mm256_srli_epi32(_sb, 23);\n\
+                 const __m256i _sm = _mm256_or_si256(_mm256_and_si256(_sb, _mm256_set1_epi32(0x007FFFFF)), _mm256_set1_epi32(0x00800000));\n\
+                 const __m256i _sh = _mm256_max_epi32(_mm256_sub_epi32(_mm256_set1_epi32(25), _se), _mm256_setzero_si256());\n\
+                 const __m256i _sub_bits = _mm256_srlv_epi32(_sm, _sh);\n\
+                 const __m256i _norm_bits = _mm256_sub_epi32(_sb, _mm256_set1_epi32(24 << 23));\n\
+                 const __m256i _is_sub = _mm256_cmpgt_epi32(_mm256_set1_epi32(25), _se);\n\
+                 const __m256 _res_sub = _mm256_castsi256_ps(_mm256_blendv_epi8(_norm_bits, _sub_bits, _is_sub));\n\
+                 _res = _mm256_blendv_ps(_res_norm, _res_sub, _sub_m);\n\
+             }}\n\
              _res = _mm256_blendv_ps(_res, _mm256_setzero_ps(), _under);\n\
              _res = _mm256_blendv_ps(_res, _mm256_set1_ps(INFINITY), _mm256_cmp_ps(x, _hi, _CMP_GE_OQ));\n\
              _res = _mm256_blendv_ps(_res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));\n\
@@ -1489,10 +1518,11 @@ fn emit_par_for_c(
         let _ = writeln!(out, "{pad}    _ctx._pyr_ptr_{ln} = _pyr_ptr_{ln};");
         let _ = writeln!(out, "{pad}    _ctx._pyr_len_{ln} = _pyr_len_{ln};");
     }
+    let par_align: i64 = if avx2_emitted { 16 } else { 1 };
     let _ = writeln!(
         out,
         "{pad}    if (_pe > _ps && (_pe - _ps) >= ({min_par_iters}LL * {step_val}LL)) {{\n\
-         {pad}        nytro_parallel_for(_ps, _pe, {step_val}, 1, _pyr_par_worker_{pid}, &_ctx);\n\
+         {pad}        nytro_parallel_for(_ps, _pe, {step_val}, {par_align}, _pyr_par_worker_{pid}, &_ctx);\n\
          {pad}    }} else if (_pe > _ps) {{\n\
          {pad}        _pyr_par_worker_{pid}(_ps, _pe, &_ctx);\n\
          {pad}    }}"
