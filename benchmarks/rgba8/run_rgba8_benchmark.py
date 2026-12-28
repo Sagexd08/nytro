@@ -53,14 +53,6 @@ def _pillow_key(image, ImageChops):
     return image, (histogram[0], sum(histogram[1:255]))
 
 
-def _percentile(sorted_values, fraction):
-    at = fraction * (len(sorted_values) - 1)
-    lo = int(at)
-    hi = min(lo + 1, len(sorted_values) - 1)
-    weight = at - lo
-    return sorted_values[lo] * (1.0 - weight) + sorted_values[hi] * weight
-
-
 def _paired_ci(rows, bootstraps, seed):
     rows = sorted(rows, key=lambda row: row["name"])
     names = tuple(range(len(rows)))
@@ -176,7 +168,7 @@ def run_benchmark(args):
         raise ValueError("bootstrap must be at least 100")
     comparisons = list(BASELINES) if args.comparison == "both" else [args.comparison]
     outputs = []
-    for comp_index, comparison in enumerate(comparisons):
+    for comparison in comparisons:
         # One compact reader and one FPNGE workspace persist through each run.
         reader = reader_mod.make_reader(lambda: reader_mod.StrictReader("read"), accelerated=True)
         encoder = encoder_mod.RGBAEncoder(args.fpnge)
