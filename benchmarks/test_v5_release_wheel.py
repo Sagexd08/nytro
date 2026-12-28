@@ -202,7 +202,22 @@ import nytro.arrow_udf as _audf
 assert os.path.realpath(_audf.__file__).startswith(venv_real), f"arrow_udf outside venv: {_audf.__file__}"
 import nytro.stdlib as _pstd
 assert os.path.realpath(_pstd.__file__).startswith(venv_real), f"stdlib outside venv: {_pstd.__file__}"
-assert set(_pstd.catalog().keys()) == {"ml", "finance", "risk", "codecs", "data"}
+assert set(_pstd.catalog().keys()) == {"ml", "finance", "risk", "codecs", "data", "byteops"}
+assert set(_pstd.catalog()["byteops"]) == {
+    "rgba_box_inplace", "rgba_key_into", "RGBA8Scanlines", "sensor_difference_into", "rgba_luma_into"
+}
+for operation in _pstd.catalog()["byteops"]:
+    assert callable(getattr(_pstd.byteops, operation))
+assert os.path.realpath(_pstd.byteops.__file__).startswith(venv_real)
+# Exercise both new kernels through the wheel's own compiler and checker.
+_frame = _pstd.byteops.RGBA8Scanlines(32, 2)
+_frame.filtered[:] = bytes(1) + bytes([0, 255, 0, 255])*32 + bytes([2]) + bytes(128)
+_pixels, _counts = _frame.restore((0, 255, 0), 12)
+assert _pixels == bytes(256) and _counts == (64, 0)
+_src = bytes([5, 90, 45, 127])*64
+assert _pstd.byteops.rgba_key_into(_src, _pixels, (0, 255, 0), 12) == (0, 64)
+assert _pixels == _src
+print("  [PASS] Isolated wheel includes the full byteops catalog and both new kernels")
 import nytro.torch_bridge as _tb
 assert os.path.realpath(_tb.__file__).startswith(venv_real), f"torch_bridge outside venv: {_tb.__file__}"
 import nytro.llm as _pllm

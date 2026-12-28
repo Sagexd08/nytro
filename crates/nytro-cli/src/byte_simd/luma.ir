@@ -1,0 +1,25 @@
+pyvir v1 module byte
+fn pattern(rgba: Slice[u8], luma: MutSlice[u8], pixels: i64, threshold: i64) -> Tuple[i64, i64] {
+  requires ((0 <= pixels) and (pixels <= 100000000));
+  requires (len(rgba) == (4 * pixels));
+  requires (len(luma) == pixels);
+  requires ((0 <= threshold) and (threshold <= 255));
+  let bright: i64 = 0;
+  let transparent: i64 = 0;
+  for i in range(0, pixels) {
+    let base: i64 = (4 * i);
+    let red: i64 = i64(rgba[base]);
+    let green: i64 = i64(rgba[(base + 1)]);
+    let blue: i64 = i64(rgba[(base + 2)]);
+    let alpha: i64 = i64(rgba[(base + 3)]);
+    let value: i64 = (((((77 * red) + (150 * green)) + (29 * blue)) + 128) >> 8);
+    luma[i] = u8(value);
+    if (value >= threshold) {
+      bright += 1;
+    }
+    if (alpha == 0) {
+      transparent += 1;
+    }
+  }
+  return (bright, transparent);
+}

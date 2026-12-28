@@ -1,0 +1,26 @@
+pyvir v1 module byte
+fn pattern(left: Slice[u8], right: Slice[u8], mask: MutSlice[u8], n: i64, threshold: i64) -> Tuple[i64, i64] {
+  requires ((0 <= n) and (n <= 100000000));
+  requires (len(left) == n);
+  requires (len(right) == n);
+  requires (len(mask) == n);
+  requires ((0 <= threshold) and (threshold <= 255));
+  let count: i64 = 0;
+  let total_delta: i64 = 0;
+  for i in range(0, n) {
+    let a: i64 = i64(left[i]);
+    let b: i64 = i64(right[i]);
+    let delta: i64 = (a - b);
+    if (delta < 0) {
+      delta = (0 - delta);
+    }
+    total_delta += delta;
+    if (delta > threshold) {
+      mask[i] = u8(255);
+      count += 1;
+    } else {
+      mask[i] = u8(0);
+    }
+  }
+  return (count, total_delta);
+}

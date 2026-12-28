@@ -1,5 +1,6 @@
 pub mod aegraph;
 pub mod audit;
+mod byte_simd;
 pub mod cas;
 pub mod codegen_c_abi3;
 pub mod codegen_c_kernels;
@@ -465,6 +466,10 @@ pub fn compile_python_file_with_options(
 
     match backend {
         CodegenBackend::C11 => {
+            let byte_mode = env::var("NYTRO_BYTE_SIMD").unwrap_or_default();
+            if !matches!(byte_mode.as_str(), "" | "off" | "avx2" | "clones") {
+                return Err("NYTRO_BYTE_SIMD must be off, clones or avx2".to_string());
+            }
             // Single-TU zero-rustc build: verified C11 kernels + embedded C11 Borrow Registry + abi3 shim!
             let c_kernels = codegen_c_kernels::emit_c_kernels_module(
                 &module,
@@ -513,6 +518,15 @@ pub fn compile_python_file_with_options(
                     ]);
                 } else {
                     cc_cmd.args(["-Wl,--gc-sections"]);
+                }
+                match byte_mode.as_str() {
+                    "avx2" => {
+                        cc_cmd.arg("-DNYTRO_ENABLE_BYTE_AVX2=1");
+                    }
+                    "clones" => {
+                        cc_cmd.arg("-DNYTRO_ENABLE_X86_TARGET_CLONES=1");
+                    }
+                    _ => {}
                 }
                 cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
                 if !cfg!(target_os = "macos") {

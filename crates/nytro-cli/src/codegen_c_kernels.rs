@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Stmt, Ty, UnaryOp};
+use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Param, Stmt, Ty, UnaryOp};
 
 pub fn emit_c_kernels_module(
     module: &Module,
@@ -38,6 +38,14 @@ pub fn emit_c_kernels_module_with_prefix(
     let _ = writeln!(&mut out, "#include <math.h>");
     let _ = writeln!(&mut out, "#include <stdlib.h>");
     let _ = writeln!(&mut out, "#include <string.h>");
+    let _ = writeln!(
+        &mut out,
+        "#if defined(NYTRO_ENABLE_X86_TARGET_CLONES) && defined(__GNUC__) && !defined(__clang__) && defined(__linux__) && defined(__x86_64__)\n\
+         #define NYTRO_C_KERNEL_TARGET_CLONES __attribute__((target_clones(\"default\", \"avx2\")))\n\
+         #else\n\
+         #define NYTRO_C_KERNEL_TARGET_CLONES\n\
+         #endif"
+    );
     let _ = writeln!(
         &mut out,
         "#if defined(_MSC_VER) && !defined(__clang__)\n\
@@ -110,6 +118,12 @@ pub fn emit_c_kernels_module_with_prefix(
          }}\n"
     );
 
+    if module.functions.iter().any(|f| {
+        f.params.iter().any(|p| param_is_u8_slice(p) || matches!(p.ty, Ty::MutSlice2D(ElemTy::U8)))
+    }) {
+        out.push_str(crate::byte_simd::HEADER);
+        out.push('\n');
+    }
     let mut loop_counter = 0usize;
     for func in &module.functions {
         let var_types = fn_var_types.get(&func.name);
@@ -131,6 +145,7 @@ pub fn emit_c_kernels_module_with_prefix(
         out.push_str(&fn_buf);
         let _ = writeln!(&mut out);
     }
+    let _ = writeln!(&mut out, "#undef NYTRO_C_KERNEL_TARGET_CLONES\n#undef NYTRO_BYTE_DISPATCH");
     out
 }
 
@@ -207,7 +222,20 @@ fn emit_c_function(
         c_params.join(", ")
     };
 
-    let _ = writeln!(out, "static {ret_ty_s} {fn_prefix}{}({param_str}) {{", func.name);
+    let target_clones = if func.params.iter().any(param_is_u8_slice)
+        && !func.params.iter().any(|p| p.is_secret)
+    {
+        "NYTRO_C_KERNEL_TARGET_CLONES "
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "static {target_clones}{ret_ty_s} {fn_prefix}{}({param_str}) {{",
+        func.name
+    );
+
+    crate::byte_simd::emit(out, func);
 
     // Silence unused parameter warnings for empty slices or ignored dimensions
     for p in &func.params {
@@ -265,6 +293,10 @@ fn emit_c_function(
         loop_counter,
     );
     let _ = writeln!(out, "}}");
+}
+
+fn param_is_u8_slice(param: &Param) -> bool {
+    matches!(param.ty, Ty::Slice(ElemTy::U8) | Ty::MutSlice(ElemTy::U8))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2989,4 +3021,63 @@ fn detect_exact_i64_add_reductions<'a>(
         }
     }
     Some(accs)
+}
+
+#[cfg(test)]
+mod target_clone_codegen_tests {
+    use crate::pyvir::Span;
+    use super::*;
+
+    fn function(name: &str, param_ty: Ty) -> Function {
+        Function {
+            name: name.to_string(),
+            params: vec![Param {
+                name: "data".to_string(),
+                ty: param_ty,
+                is_secret: false,
+                span: Span::new(1, 1),
+            }],
+            ret_ty: Ty::Void,
+            ret_tuple: Vec::new(),
+            struct_params: Vec::new(),
+            ret_struct: None,
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            body: Vec::new(),
+            span: Span::new(1, 1),
+        }
+    }
+
+    #[test]
+    fn target_clone_opt_in_is_limited_to_one_dimensional_u8_slices() {
+        let module = Module {
+            name: "target_clone_test".to_string(),
+            functions: vec![
+                function("read_bytes", Ty::Slice(ElemTy::U8)),
+                function("write_bytes", Ty::MutSlice(ElemTy::U8)),
+                function("read_words", Ty::Slice(ElemTy::I64)),
+                function("read_byte_matrix", Ty::Slice2D(ElemTy::U8)),
+            ],
+            structs: Vec::new(),
+        };
+
+        let c = emit_c_kernels_module_with_prefix(
+            &module,
+            &HashMap::new(),
+            &HashSet::new(),
+            "test_fn_",
+        );
+
+        assert!(c.contains(
+            "#if defined(NYTRO_ENABLE_X86_TARGET_CLONES) && defined(__GNUC__) && !defined(__clang__)"
+        ));
+        assert!(c.contains(
+            "#define NYTRO_C_KERNEL_TARGET_CLONES __attribute__((target_clones(\"default\", \"avx2\")))"
+        ));
+        assert!(c.ends_with("#undef NYTRO_C_KERNEL_TARGET_CLONES\n#undef NYTRO_BYTE_DISPATCH\n"));
+        assert!(c.contains("static NYTRO_C_KERNEL_TARGET_CLONES void test_fn_read_bytes("));
+        assert!(c.contains("static NYTRO_C_KERNEL_TARGET_CLONES void test_fn_write_bytes("));
+        assert!(c.contains("static void test_fn_read_words("));
+        assert!(c.contains("static void test_fn_read_byte_matrix("));
+    }
 }
