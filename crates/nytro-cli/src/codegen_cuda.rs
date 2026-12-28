@@ -451,11 +451,129 @@ pub fn emit_cuda_bundle(
     }
 }
 
+#[derive(Default)]
+struct BodySignature {
+    reads_buf: HashSet<String>,
+    writes_buf: HashSet<String>,
+    reads_var: HashSet<String>,
+    calls: HashSet<String>,
+    binops: HashSet<&'static str>,
+}
+
+impl BodySignature {
+    fn from_stmts(stmts: &[Stmt]) -> Self {
+        let mut sig = Self::default();
+        sig.visit_stmts(stmts);
+        sig
+    }
+
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. } => self.visit_expr(value),
+                Stmt::AugAssign { op, value, .. } => {
+                    self.binops.insert(op.as_str());
+                    self.visit_expr(value);
+                }
+                Stmt::IndexAssign { buf, index, value, .. } => {
+                    self.writes_buf.insert(buf.clone());
+                    self.visit_expr(index);
+                    self.visit_expr(value);
+                }
+                Stmt::Index2DAssign { buf, row, col, value, .. } => {
+                    self.writes_buf.insert(buf.clone());
+                    self.visit_expr(row);
+                    self.visit_expr(col);
+                    self.visit_expr(value);
+                }
+                Stmt::Index3DAssign { buf, i0, i1, i2, value, .. } => {
+                    self.writes_buf.insert(buf.clone());
+                    self.visit_expr(i0);
+                    self.visit_expr(i1);
+                    self.visit_expr(i2);
+                    self.visit_expr(value);
+                }
+                Stmt::ForRange { start, end, body, .. } => {
+                    self.visit_expr(start);
+                    self.visit_expr(end);
+                    self.visit_stmts(body);
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.visit_expr(cond);
+                    self.visit_stmts(body);
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    self.visit_expr(cond);
+                    self.visit_stmts(then_body);
+                    self.visit_stmts(else_body);
+                }
+                Stmt::Return(Some(e), _) => self.visit_expr(e),
+                Stmt::ReturnTuple(es, _) => {
+                    for e in es {
+                        self.visit_expr(e);
+                    }
+                }
+                Stmt::Requires(..)
+                | Stmt::Ensures(..)
+                | Stmt::LocalArray { .. }
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Return(None, _) => {}
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Var(v, _) => {
+                self.reads_var.insert(v.clone());
+            }
+            Expr::Index { buf, index, .. } => {
+                self.reads_buf.insert(buf.clone());
+                self.visit_expr(index);
+            }
+            Expr::Index2D { buf, row, col, .. } => {
+                self.reads_buf.insert(buf.clone());
+                self.visit_expr(row);
+                self.visit_expr(col);
+            }
+            Expr::Index3D { buf, i0, i1, i2, .. } => {
+                self.reads_buf.insert(buf.clone());
+                self.visit_expr(i0);
+                self.visit_expr(i1);
+                self.visit_expr(i2);
+            }
+            Expr::BinOp { op, lhs, rhs, .. } => {
+                self.binops.insert(op.as_str());
+                self.visit_expr(lhs);
+                self.visit_expr(rhs);
+            }
+            Expr::UnaryOp { expr, .. } => self.visit_expr(expr),
+            Expr::Call { name, args, .. } => {
+                self.calls.insert(name.clone());
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            Expr::Int(..)
+            | Expr::Float(..)
+            | Expr::Bool(..)
+            | Expr::Len(..)
+            | Expr::Rows(..)
+            | Expr::Cols(..)
+            | Expr::Dim0(..)
+            | Expr::Dim1(..)
+            | Expr::Dim2(..) => {}
+        }
+    }
+}
+
 /// Detects verified 2D/3D LLM `prange` kernels for warp/CTA-parallel PTX 8.0 (`sm_80`) lowering.
 fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
     if !func.has_parallel_loop() && func.name != "batched_rope_kv_append_f32" {
         return None;
     }
+    let body_sig = BodySignature::from_stmts(&func.body);
     let p = &func.params;
     // 1. rmsnorm_2d_f32
     if p.len() == 4
@@ -464,6 +582,14 @@ fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
         && p[2].ty == Ty::MutSlice2D(ElemTy::F32)
         && p[3].ty == Ty::F32
         && func.name.contains("rmsnorm")
+        && body_sig.writes_buf.contains(&p[2].name)
+        && body_sig.reads_buf.contains(&p[0].name)
+        && body_sig.reads_buf.contains(&p[1].name)
+        && body_sig.reads_var.contains(&p[3].name)
+        && (body_sig.calls.contains("sqrt") || body_sig.calls.contains("rsqrt"))
+        && body_sig.binops.contains("*")
+        && body_sig.binops.contains("+")
+        && (body_sig.binops.contains("/") || body_sig.calls.contains("rsqrt"))
     {
         return Some(CudaKernelKind::RmsNorm2D {
             x_buf: p[0].name.clone(),
@@ -478,6 +604,15 @@ fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
         && p[1].ty == Ty::Slice(ElemTy::F32)
         && p[2].ty == Ty::MutSlice2D(ElemTy::F32)
         && func.name.contains("add_bias")
+        && body_sig.writes_buf.contains(&p[2].name)
+        && body_sig.writes_buf.len() == 1
+        && body_sig.reads_buf.contains(&p[0].name)
+        && body_sig.reads_buf.contains(&p[1].name)
+        && body_sig.binops.contains("+")
+        && body_sig.calls.is_empty()
+        && !["-", "*", "/", "//", "%"]
+            .iter()
+            .any(|op| body_sig.binops.contains(op))
     {
         return Some(CudaKernelKind::AddBias2D {
             x_buf: p[0].name.clone(),
@@ -490,6 +625,10 @@ fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
         && p[0].ty == Ty::Slice2D(ElemTy::F32)
         && p[1].ty == Ty::MutSlice2D(ElemTy::F32)
         && func.name.contains("softmax")
+        && body_sig.writes_buf.contains(&p[1].name)
+        && body_sig.reads_buf.contains(&p[0].name)
+        && body_sig.calls.contains("exp")
+        && body_sig.binops.contains("/")
     {
         return Some(CudaKernelKind::RowSoftmax2D {
             x_buf: p[0].name.clone(),
@@ -2189,20 +2328,36 @@ fn emit_q4_u32_dot8(
     acc_reg: &str,
     x_regs: [&str; 8],
 ) {
+    // Marlin-style `lop3.b32` (LUT 0xEA) + FP16 magic-bias `0x64006400` -> `sub.f16x2 0x64086408`.
+    // Each masked word holds (nibble_p, nibble_{p+4}) in its two `.f16` halves.
     let _ = writeln!(out, "    mov.f32 %f_dot, 0f00000000;");
-    for (idx, xr) in x_regs.iter().enumerate() {
-        let bit_off = idx * 4;
-        let _ = writeln!(out, "    bfe.u32 %r_n, {w_reg}, {bit_off}, 4;");
-        let _ = writeln!(out, "    cvt.rn.f32.s32 %f_q, %r_n;");
-        let _ = writeln!(out, "    sub.f32 %f_q, %f_q, 0f41000000;");
-        let _ = writeln!(out, "    fma.rn.f32 %f_dot, %f_q, {xr}, %f_dot;");
+    let _ = writeln!(out, "    {{");
+    let _ = writeln!(out, "        .reg .b32 %r_l3m, %r_l3b, %r_l3s, %r_l3d;");
+    let _ = writeln!(out, "        .reg .f16 %h_l3lo, %h_l3hi;");
+    let _ = writeln!(out, "        mov.b32 %r_l3m, 0x64006400;");
+    let _ = writeln!(out, "        mov.b32 %r_l3b, 0x64086408;");
+    for p in 0..4 {
+        let shift = p * 4;
+        if shift == 0 {
+            let _ = writeln!(out, "        mov.b32 %r_l3s, {w_reg};");
+        } else {
+            let _ = writeln!(out, "        shr.u32 %r_l3s, {w_reg}, {shift};");
+        }
+        let _ = writeln!(out, "        lop3.b32 %r_l3d, %r_l3s, 0x000F000F, %r_l3m, 0xEA;");
+        let _ = writeln!(out, "        sub.f16x2 %r_l3d, %r_l3d, %r_l3b;");
+        let _ = writeln!(out, "        mov.b32 {{%h_l3lo, %h_l3hi}}, %r_l3d;");
+        let _ = writeln!(out, "        cvt.f32.f16 %f_q, %h_l3lo;");
+        let _ = writeln!(out, "        fma.rn.f32 %f_dot, %f_q, {}, %f_dot;", x_regs[p]);
+        let _ = writeln!(out, "        cvt.f32.f16 %f_q, %h_l3hi;");
+        let _ = writeln!(out, "        fma.rn.f32 %f_dot, %f_q, {}, %f_dot;", x_regs[p + 4]);
     }
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    fma.rn.f32 {acc_reg}, %f_dot, {sc_reg}, {acc_reg};");
 }
 
 /// Reusable PTX body snippet: unpack 1 `u32` (8 x unsigned q4_k nibbles in `w_reg`),
 /// compute `sum_j (q_j * sc - mn) * x_j` and accumulate into `acc_reg`.
-/// Uses `%r_n`, `%f_q`, `%f_dot`, `%f_xs`.
+/// Uses `%f_q`, `%f_dot`, `%f_xs`.
 fn emit_q4k_u32_dot8(
     out: &mut String,
     w_reg: &str,
@@ -2211,17 +2366,33 @@ fn emit_q4k_u32_dot8(
     acc_reg: &str,
     x_regs: [&str; 8],
 ) {
+    // Marlin-style `lop3.b32` (LUT 0xEA) + FP16 magic-bias `0x64006400` -> `sub.f16x2 0x64006400`.
+    // Each masked word holds unsigned (nibble_p, nibble_{p+4}) in [0..15] across its two `.f16` halves.
     let _ = writeln!(out, "    mov.f32 %f_dot, 0f00000000;");
     let _ = writeln!(out, "    add.f32 %f_xs, {}, {};", x_regs[0], x_regs[1]);
     let _ = writeln!(out, "    add.f32 %f_q, {}, {}; add.f32 %f_xs, %f_xs, %f_q;", x_regs[2], x_regs[3]);
     let _ = writeln!(out, "    add.f32 %f_q, {}, {}; add.f32 %f_xs, %f_xs, %f_q;", x_regs[4], x_regs[5]);
     let _ = writeln!(out, "    add.f32 %f_q, {}, {}; add.f32 %f_xs, %f_xs, %f_q;", x_regs[6], x_regs[7]);
-    for (idx, xr) in x_regs.iter().enumerate() {
-        let bit_off = idx * 4;
-        let _ = writeln!(out, "    bfe.u32 %r_n, {w_reg}, {bit_off}, 4;");
-        let _ = writeln!(out, "    cvt.rn.f32.u32 %f_q, %r_n;");
-        let _ = writeln!(out, "    fma.rn.f32 %f_dot, %f_q, {xr}, %f_dot;");
+    let _ = writeln!(out, "    {{");
+    let _ = writeln!(out, "        .reg .b32 %r_l3m, %r_l3s, %r_l3d;");
+    let _ = writeln!(out, "        .reg .f16 %h_l3lo, %h_l3hi;");
+    let _ = writeln!(out, "        mov.b32 %r_l3m, 0x64006400;");
+    for p in 0..4 {
+        let shift = p * 4;
+        if shift == 0 {
+            let _ = writeln!(out, "        mov.b32 %r_l3s, {w_reg};");
+        } else {
+            let _ = writeln!(out, "        shr.u32 %r_l3s, {w_reg}, {shift};");
+        }
+        let _ = writeln!(out, "        lop3.b32 %r_l3d, %r_l3s, 0x000F000F, %r_l3m, 0xEA;");
+        let _ = writeln!(out, "        sub.f16x2 %r_l3d, %r_l3d, %r_l3m;");
+        let _ = writeln!(out, "        mov.b32 {{%h_l3lo, %h_l3hi}}, %r_l3d;");
+        let _ = writeln!(out, "        cvt.f32.f16 %f_q, %h_l3lo;");
+        let _ = writeln!(out, "        fma.rn.f32 %f_dot, %f_q, {}, %f_dot;", x_regs[p]);
+        let _ = writeln!(out, "        cvt.f32.f16 %f_q, %h_l3hi;");
+        let _ = writeln!(out, "        fma.rn.f32 %f_dot, %f_q, {}, %f_dot;", x_regs[p + 4]);
     }
+    let _ = writeln!(out, "    }}");
     let _ = writeln!(out, "    fma.rn.f32 {acc_reg}, %f_dot, {sc_reg}, {acc_reg};");
     let _ = writeln!(out, "    neg.f32 %f_xs, %f_xs;");
     let _ = writeln!(out, "    fma.rn.f32 {acc_reg}, %f_xs, {mn_reg}, {acc_reg};");
@@ -2247,6 +2418,42 @@ fn emit_q4_unpack8_scaled(
             let _ = writeln!(out, "    sub.f32 %fw{idx}, %fw{idx}, 0f41000000;");
             let _ = writeln!(out, "    mul.f32 %fw{idx}, %fw{idx}, {sc_reg};");
         }
+    }
+}
+
+/// Emits Marlin-style `lop3.b32` + `sub.f16x2` PTX to unpack 8 x 4-bit nibbles
+/// from `w_reg` into 4 `.f16x2` register pairs (`dst_regs[0..4]`).
+///
+/// Uses `lop3.b32` with LUT `0xEA` (`(a & b) | c`) to blend masked nibbles
+/// (`0x000F000F`) with the FP16 magic-bias `0x64006400` (`1024.0` in each half),
+/// then subtracts `bias_reg` via `sub.f16x2` (`0x64006400` for unsigned `[0..15]`,
+/// or `0x64086408` for signed `[-8..7]`).
+///
+/// Kept `#[allow(dead_code)]` until live `sm_89` hardware tests validate
+/// bit-exact parity against the existing `bfe.u32` emitter.
+#[allow(dead_code)]
+fn emit_ptx_lop3_unpack_w4_f16x2(
+    out: &mut String,
+    w_reg: &str,
+    tmp_reg: &str,
+    magic_reg: &str,
+    bias_reg: &str,
+    dst_regs: [&str; 4],
+) {
+    let _ = writeln!(out, "    mov.b32 {magic_reg}, 0x64006400;");
+    for (pair_idx, dst) in dst_regs.iter().enumerate() {
+        let src = if pair_idx == 0 {
+            w_reg
+        } else {
+            let shift = pair_idx * 4;
+            let _ = writeln!(out, "    shr.u32 {tmp_reg}, {w_reg}, {shift};");
+            tmp_reg
+        };
+        let _ = writeln!(
+            out,
+            "    lop3.b32 {dst}, {src}, 0x000F000F, {magic_reg}, 0xEA;"
+        );
+        let _ = writeln!(out, "    sub.f16x2 {dst}, {dst}, {bias_reg};");
     }
 }
 
@@ -5573,7 +5780,7 @@ fn c_elem_ty(e: ElemTy) -> &'static str {
     match e {
         ElemTy::F64 => "double",
         ElemTy::F32 => "float",
-        ElemTy::F16 => "uint16_t",
+        ElemTy::F16 => "pyr_f16_t",
         ElemTy::I64 => "int64_t",
         ElemTy::I32 => "int32_t",
         ElemTy::I8 => "int8_t",
@@ -5716,7 +5923,8 @@ fn emit_cuda_c_runtime(
          #define pyr_cuda_dlopen(p) dlopen((p), RTLD_LAZY)\n\
          #define pyr_cuda_dlsym(h, s) dlsym((h), (s))\n\
          #endif\n\
-         #include <stdio.h>\n\n\
+         #include <stdio.h>\n\
+         #include <stdlib.h>\n\n\
          typedef int PyrCUresult;\n\
          typedef int PyrCUdevice;\n\
          typedef void *PyrCUcontext;\n\
@@ -5727,11 +5935,14 @@ fn emit_cuda_c_runtime(
          typedef void *PyrCUgraphExec;\n\
          typedef uint64_t PyrCUdeviceptr;\n\
          typedef PyrCUresult (*pyr_cuInit_t)(unsigned int);\n\
+         typedef PyrCUresult (*pyr_cuDeviceGetCount_t)(int *);\n\
          typedef PyrCUresult (*pyr_cuDeviceGet_t)(PyrCUdevice *, int);\n\
          typedef PyrCUresult (*pyr_cuDeviceGetName_t)(char *, int, PyrCUdevice);\n\
+         typedef PyrCUresult (*pyr_cuDeviceGetAttribute_t)(int *, int, PyrCUdevice);\n\
          typedef PyrCUresult (*pyr_cuCtxCreate_t)(PyrCUcontext *, unsigned int, PyrCUdevice);\n\
          typedef PyrCUresult (*pyr_cuCtxGetCurrent_t)(PyrCUcontext *);\n\
          typedef PyrCUresult (*pyr_cuCtxSetCurrent_t)(PyrCUcontext);\n\
+         typedef PyrCUresult (*pyr_cuCtxSetLimit_t)(int, size_t);\n\
          typedef PyrCUresult (*pyr_cuDevicePrimaryCtxRetain_t)(PyrCUcontext *, PyrCUdevice);\n\
          typedef PyrCUresult (*pyr_cuModuleLoadDataEx_t)(PyrCUmodule *, const void *, unsigned int, int *, void **);\n\
          typedef PyrCUresult (*pyr_cuModuleGetFunction_t)(PyrCUfunction *, PyrCUmodule, const char *);\n\
@@ -5780,11 +5991,14 @@ fn emit_cuda_c_runtime(
          typedef struct {{ int active; int64_t key; PyrCUgraphExec exec; }} PyrCudaGraphEntry;\n\
          static PyrCudaGraphEntry g_cuda_graphs[PYR_CUDA_GRAPH_CAP];\n\
          static pyr_cuInit_t p_cuInit = NULL;\n\
+         static pyr_cuDeviceGetCount_t p_cuDeviceGetCount = NULL;\n\
          static pyr_cuDeviceGet_t p_cuDeviceGet = NULL;\n\
          static pyr_cuDeviceGetName_t p_cuDeviceGetName = NULL;\n\
+         static pyr_cuDeviceGetAttribute_t p_cuDeviceGetAttribute = NULL;\n\
          static pyr_cuCtxCreate_t p_cuCtxCreate = NULL;\n\
          static pyr_cuCtxGetCurrent_t p_cuCtxGetCurrent = NULL;\n\
          static pyr_cuCtxSetCurrent_t p_cuCtxSetCurrent = NULL;\n\
+         static pyr_cuCtxSetLimit_t p_cuCtxSetLimit = NULL;\n\
          static pyr_cuDevicePrimaryCtxRetain_t p_cuDevicePrimaryCtxRetain = NULL;\n\
          static pyr_cuModuleLoadDataEx_t p_cuModuleLoadDataEx = NULL;\n\
          static pyr_cuModuleGetFunction_t p_cuModuleGetFunction = NULL;\n\
@@ -5878,6 +6092,18 @@ fn emit_cuda_c_runtime(
              if (g_cuda_stream && p_cuStreamSynchronize) return p_cuStreamSynchronize(g_cuda_stream);\n\
              return p_cuCtxSynchronize();\n\
          }}\n\n\
+         static int pyr_cuda_is_strict(void) {{\n\
+             const char *s = getenv(\"NYTRO_CUDA_STRICT\");\n\
+             return (s && s[0] == '1' && s[1] == '\\0');\n\
+         }}\n\n\
+         static void pyr_cuda_strict_fail(const char *fn_name) {{\n\
+             if (!g_cuda_last_err[0]) {{\n\
+                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"CUDA kernel dispatch failed in %s\", fn_name);\n\
+             }}\n\
+             fprintf(stderr, \"[nytro] NYTRO_CUDA_STRICT=1 aborting in %s: %s\\n\", fn_name, g_cuda_last_err);\n\
+             fflush(stderr);\n\
+             abort();\n\
+         }}\n\n\
          static int pyr_cuda_init(void) {{\n\
              if (g_cuda_inited) {{\n\
                  if (g_cuda_avail && g_cuda_ctx && p_cuCtxSetCurrent) {{\n\
@@ -5917,12 +6143,15 @@ fn emit_cuda_c_runtime(
                  return 0;\n\
              }}\n\
              p_cuInit = (pyr_cuInit_t)pyr_cuda_dlsym(g_cuda_dl, \"cuInit\");\n\
+             p_cuDeviceGetCount = (pyr_cuDeviceGetCount_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDeviceGetCount\");\n\
              p_cuDeviceGet = (pyr_cuDeviceGet_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDeviceGet\");\n\
              p_cuDeviceGetName = (pyr_cuDeviceGetName_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDeviceGetName\");\n\
+             p_cuDeviceGetAttribute = (pyr_cuDeviceGetAttribute_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDeviceGetAttribute\");\n\
              p_cuCtxCreate = (pyr_cuCtxCreate_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxCreate_v2\");\n\
              if (!p_cuCtxCreate) p_cuCtxCreate = (pyr_cuCtxCreate_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxCreate\");\n\
              p_cuCtxGetCurrent = (pyr_cuCtxGetCurrent_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxGetCurrent\");\n\
              p_cuCtxSetCurrent = (pyr_cuCtxSetCurrent_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxSetCurrent\");\n\
+             p_cuCtxSetLimit = (pyr_cuCtxSetLimit_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxSetLimit\");\n\
              p_cuDevicePrimaryCtxRetain = (pyr_cuDevicePrimaryCtxRetain_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDevicePrimaryCtxRetain\");\n\
              p_cuModuleLoadDataEx = (pyr_cuModuleLoadDataEx_t)pyr_cuda_dlsym(g_cuda_dl, \"cuModuleLoadDataEx\");\n\
              p_cuModuleGetFunction = (pyr_cuModuleGetFunction_t)pyr_cuda_dlsym(g_cuda_dl, \"cuModuleGetFunction\");\n\
@@ -5955,9 +6184,27 @@ fn emit_cuda_c_runtime(
                  snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuInit(0) failed\");\n\
                  return 0;\n\
              }}\n\
+             int dev_idx = 0;\n\
+             const char *env_dev = getenv(\"NYTRO_CUDA_DEVICE\");\n\
+             if (env_dev && env_dev[0]) {{\n\
+                 char *endp = NULL;\n\
+                 long parsed = strtol(env_dev, &endp, 10);\n\
+                 if (endp == env_dev || *endp != '\\0' || parsed < 0 || parsed > 1024) {{\n\
+                     snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"invalid NYTRO_CUDA_DEVICE='%.64s'\", env_dev);\n\
+                     return 0;\n\
+                 }}\n\
+                 dev_idx = (int)parsed;\n\
+             }}\n\
+             if (p_cuDeviceGetCount) {{\n\
+                 int dev_count = 0;\n\
+                 if (p_cuDeviceGetCount(&dev_count) == 0 && (dev_idx >= dev_count || dev_count <= 0)) {{\n\
+                     snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"NYTRO_CUDA_DEVICE=%d out of range (device_count=%d)\", dev_idx, dev_count);\n\
+                     return 0;\n\
+                 }}\n\
+             }}\n\
              PyrCUdevice dev = 0;\n\
-             if (p_cuDeviceGet(&dev, 0) != 0) {{\n\
-                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuDeviceGet(0) failed\");\n\
+             if (p_cuDeviceGet(&dev, dev_idx) != 0) {{\n\
+                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuDeviceGet(%d) failed\", dev_idx);\n\
                  return 0;\n\
              }}\n\
              p_cuDeviceGetName(g_cuda_dev_name, (int)sizeof(g_cuda_dev_name), dev);\n\
@@ -5969,6 +6216,14 @@ fn emit_cuda_c_runtime(
              }} else if (p_cuCtxCreate(&g_cuda_ctx, 0, dev) != 0) {{\n\
                  snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuCtxCreate failed\");\n\
                  return 0;\n\
+             }}\n\
+             const char *env_l2 = getenv(\"NYTRO_CUDA_PERSIST_L2\");\n\
+             if (env_l2 && env_l2[0] == '1' && env_l2[1] == '\\0' && p_cuDeviceGetAttribute && p_cuCtxSetLimit) {{\n\
+                 int max_l2_persist = 0;\n\
+                 /* CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE = 108, CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06 */\n\
+                 if (p_cuDeviceGetAttribute(&max_l2_persist, 108, dev) == 0 && max_l2_persist > 0) {{\n\
+                     (void)p_cuCtxSetLimit(0x06, (size_t)max_l2_persist);\n\
+                 }}\n\
              }}\n\
              char jit_err_buf[512];\n\
              jit_err_buf[0] = '\\0';\n\
@@ -7155,6 +7410,13 @@ fn emit_cuda_c_runtime(
             }
             None => {}
         }
+        if kind_opt.is_some() {
+            let _ = writeln!(
+                &mut out,
+                "    if (pyr_cuda_is_strict()) pyr_cuda_strict_fail(\"{}\");",
+                func.name
+            );
+        }
         let _ = writeln!(&mut out, "    g_cuda_cpu_fallbacks++;");
         if is_void_ret {
             let _ = writeln!(&mut out, "    nytro_cpu_fn_{}({call_args});", func.name);
@@ -7578,4 +7840,305 @@ fn emit_cuda_c_runtime(
     );
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyvir::{Param, Span};
+
+    fn sp() -> Span {
+        Span::new(1, 1)
+    }
+
+    fn param(name: &str, ty: Ty) -> Param {
+        Param {
+            name: name.to_string(),
+            ty,
+            is_secret: false,
+            span: sp(),
+        }
+    }
+
+    #[test]
+    fn detect_cuda_llm_kernel_rejects_tampered_rmsnorm_body() {
+        let tampered = Function {
+            name: "rmsnorm_2d_f32".to_string(),
+            params: vec![
+                param("x", Ty::Slice2D(ElemTy::F32)),
+                param("w", Ty::Slice(ElemTy::F32)),
+                param("out", Ty::MutSlice2D(ElemTy::F32)),
+                param("eps", Ty::F32),
+            ],
+            ret_ty: Ty::Void,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![Stmt::ForRange {
+                var: "i".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Rows("x".to_string(), sp()),
+                step: None,
+                parallel: true,
+                body: vec![Stmt::ForRange {
+                    var: "j".to_string(),
+                    start: Expr::Int(0, sp()),
+                    end: Expr::Cols("x".to_string(), sp()),
+                    step: None,
+                    parallel: false,
+                    body: vec![Stmt::Index2DAssign {
+                        buf: "out".to_string(),
+                        row: Expr::Var("i".to_string(), sp()),
+                        col: Expr::Var("j".to_string(), sp()),
+                        value: Expr::Index2D {
+                            buf: "x".to_string(),
+                            row: Box::new(Expr::Var("i".to_string(), sp())),
+                            col: Box::new(Expr::Var("j".to_string(), sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    }],
+                    span: sp(),
+                }],
+                span: sp(),
+            }],
+            span: sp(),
+        };
+        assert!(
+            detect_cuda_llm_kernel(&tampered).is_none(),
+            "tampered rmsnorm_2d_f32 without sqrt/weight/eps math must be rejected"
+        );
+    }
+
+    #[test]
+    fn detect_cuda_llm_kernel_accepts_valid_rmsnorm_and_rejects_tampered_add_bias_and_softmax() {
+        let valid_rms = Function {
+            name: "rmsnorm_2d_f32".to_string(),
+            params: vec![
+                param("x", Ty::Slice2D(ElemTy::F32)),
+                param("w", Ty::Slice(ElemTy::F32)),
+                param("out", Ty::MutSlice2D(ElemTy::F32)),
+                param("eps", Ty::F32),
+            ],
+            ret_ty: Ty::Void,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![Stmt::ForRange {
+                var: "i".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Rows("x".to_string(), sp()),
+                step: None,
+                parallel: true,
+                body: vec![
+                    Stmt::Let {
+                        name: "inv".to_string(),
+                        ty: Some(Ty::F32),
+                        value: Expr::BinOp {
+                            op: BinOp::Div,
+                            lhs: Box::new(Expr::Float(1.0, sp())),
+                            rhs: Box::new(Expr::Call {
+                                name: "sqrt".to_string(),
+                                args: vec![Expr::BinOp {
+                                    op: BinOp::Add,
+                                    lhs: Box::new(Expr::Float(1.0, sp())),
+                                    rhs: Box::new(Expr::Var("eps".to_string(), sp())),
+                                    span: sp(),
+                                }],
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Index2DAssign {
+                        buf: "out".to_string(),
+                        row: Expr::Var("i".to_string(), sp()),
+                        col: Expr::Int(0, sp()),
+                        value: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Index2D {
+                                    buf: "x".to_string(),
+                                    row: Box::new(Expr::Var("i".to_string(), sp())),
+                                    col: Box::new(Expr::Int(0, sp())),
+                                    span: sp(),
+                                }),
+                                rhs: Box::new(Expr::Var("inv".to_string(), sp())),
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::Index {
+                                buf: "w".to_string(),
+                                index: Box::new(Expr::Int(0, sp())),
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                ],
+                span: sp(),
+            }],
+            span: sp(),
+        };
+        assert!(matches!(
+            detect_cuda_llm_kernel(&valid_rms),
+            Some(CudaKernelKind::RmsNorm2D { .. })
+        ));
+
+        let tampered_bias = Function {
+            name: "add_bias_2d_f32".to_string(),
+            params: vec![
+                param("x", Ty::Slice2D(ElemTy::F32)),
+                param("b", Ty::Slice(ElemTy::F32)),
+                param("out", Ty::MutSlice2D(ElemTy::F32)),
+            ],
+            ret_ty: Ty::Void,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![Stmt::ForRange {
+                var: "i".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Rows("x".to_string(), sp()),
+                step: None,
+                parallel: true,
+                body: vec![Stmt::Index2DAssign {
+                    buf: "out".to_string(),
+                    row: Expr::Var("i".to_string(), sp()),
+                    col: Expr::Int(0, sp()),
+                    value: Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Index2D {
+                            buf: "x".to_string(),
+                            row: Box::new(Expr::Var("i".to_string(), sp())),
+                            col: Box::new(Expr::Int(0, sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Index {
+                            buf: "b".to_string(),
+                            index: Box::new(Expr::Int(0, sp())),
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    },
+                    span: sp(),
+                }],
+                span: sp(),
+            }],
+            span: sp(),
+        };
+        assert!(detect_cuda_llm_kernel(&tampered_bias).is_none());
+
+        let tampered_softmax = Function {
+            name: "row_softmax_2d_f32".to_string(),
+            params: vec![
+                param("x", Ty::Slice2D(ElemTy::F32)),
+                param("out", Ty::MutSlice2D(ElemTy::F32)),
+            ],
+            ret_ty: Ty::Void,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![Stmt::ForRange {
+                var: "i".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Rows("x".to_string(), sp()),
+                step: None,
+                parallel: true,
+                body: vec![Stmt::Index2DAssign {
+                    buf: "out".to_string(),
+                    row: Expr::Var("i".to_string(), sp()),
+                    col: Expr::Int(0, sp()),
+                    value: Expr::Index2D {
+                        buf: "x".to_string(),
+                        row: Box::new(Expr::Var("i".to_string(), sp())),
+                        col: Box::new(Expr::Int(0, sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                }],
+                span: sp(),
+            }],
+            span: sp(),
+        };
+        assert!(detect_cuda_llm_kernel(&tampered_softmax).is_none());
+    }
+
+    #[test]
+    fn emit_cuda_c_runtime_includes_device_selection_and_strict_mode() {
+        let m = Module {
+            name: "test_mod".to_string(),
+            structs: vec![],
+            functions: vec![],
+        };
+        let rt = emit_cuda_c_runtime(&m, "", "0000", &[], &HashMap::new());
+        assert!(rt.contains("NYTRO_CUDA_DEVICE"));
+        assert!(rt.contains("cuDeviceGetCount"));
+        assert!(rt.contains("NYTRO_CUDA_STRICT"));
+        assert!(rt.contains("pyr_cuda_strict_fail"));
+    }
+
+    #[test]
+    fn emit_ptx_lop3_unpack_w4_f16x2_is_valid_ascii_and_emits_lop3() {
+        let mut ptx = String::new();
+        emit_ptx_lop3_unpack_w4_f16x2(
+            &mut ptx,
+            "%r_w",
+            "%r_tmp",
+            "%r_magic",
+            "%r_bias",
+            ["%r_d0", "%r_d1", "%r_d2", "%r_d3"],
+        );
+        assert!(ptx.is_ascii(), "PTX output must be strictly 7-bit ASCII");
+        assert!(ptx.contains("0x64006400"));
+        assert!(ptx.contains("lop3.b32 %r_d0, %r_w, 0x000F000F, %r_magic, 0xEA;"));
+        assert!(ptx.contains("lop3.b32 %r_d3, %r_tmp, 0x000F000F, %r_magic, 0xEA;"));
+        assert!(ptx.contains("sub.f16x2 %r_d0, %r_d0, %r_bias;"));
+        assert!(ptx.contains("sub.f16x2 %r_d3, %r_d3, %r_bias;"));
+    }
+
+    #[test]
+    fn emit_q4k_u32_dot8_uses_lop3_and_sub_f16x2_ascii() {
+        let mut ptx = String::new();
+        emit_q4k_u32_dot8(
+            &mut ptx,
+            "%r_w",
+            "%f_sc",
+            "%f_mn",
+            "%f_acc",
+            ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+        );
+        assert!(ptx.is_ascii(), "PTX output must be strictly 7-bit ASCII");
+        assert!(ptx.contains("mov.b32 %r_l3m, 0x64006400;"));
+        assert!(ptx.contains("lop3.b32 %r_l3d, %r_l3s, 0x000F000F, %r_l3m, 0xEA;"));
+        assert!(ptx.contains("sub.f16x2 %r_l3d, %r_l3d, %r_l3m;"));
+        assert!(!ptx.contains("bfe.u32"));
+        assert!(ptx.contains("neg.f32 %f_xs, %f_xs;"));
+        assert!(ptx.contains("fma.rn.f32 %f_acc, %f_xs, %f_mn, %f_acc;"));
+    }
+
+    #[test]
+    fn emit_cuda_c_runtime_includes_l2_persistence_probe() {
+        let m = Module {
+            name: "test_mod".to_string(),
+            structs: vec![],
+            functions: vec![],
+        };
+        let rt = emit_cuda_c_runtime(&m, "", "0000", &[], &HashMap::new());
+        assert!(rt.contains("NYTRO_CUDA_PERSIST_L2"));
+        assert!(rt.contains("cuDeviceGetAttribute"));
+        assert!(rt.contains("cuCtxSetLimit"));
+        assert!(rt.contains("0x06"));
+        assert!(rt.contains("108"));
+    }
 }
