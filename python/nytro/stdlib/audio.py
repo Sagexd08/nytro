@@ -6604,8 +6604,248 @@ def kaldi_fbank_lfr_cmvn_f32(
     return out_arr
 
 
+@lru_cache(maxsize=1)
+def get_pcm16_stream_box_downsample_u8() -> Any:
+    """Verified stateful s16le mono box-average downsampler (exact floor division).
+
+    Matches ``sum(data[i:i + step]) // step`` over signed little-endian 16-bit
+    PCM byte pairs (``Slice[u8]``) with zero intermediate ``array('h')`` allocation.
+    """
+    @verified
+    def stdlib_pcm16_stream_box_downsample_u8(
+        pcm: Slice[u8],
+        step: i64,
+        n_out: i64,
+        out_pcm: MutSlice[u8],
+    ) -> i64:
+        requires(len(pcm) >= 2)
+        requires(len(pcm) <= 100000000)
+        requires(step >= 1)
+        requires(step <= 64)
+        requires(n_out >= 1)
+        requires(n_out <= 50000000)
+        requires(len(out_pcm) >= n_out * 2)
+        requires(len(pcm) >= n_out * step * 2)
+        ensures(result >= 0)
+        for o in range(0, n_out):
+            o_c: i64 = o
+            if o_c < 0:
+                o_c = 0
+            if o_c >= n_out:
+                o_c = n_out - 1
+            base: i64 = o_c * step
+            acc: i64 = 0
+            for k in range(0, step):
+                idx: i64 = base + k
+                if idx < 0:
+                    idx = 0
+                if idx > 50000000:
+                    idx = 50000000
+                lo_i: i64 = idx * 2
+                if lo_i < 0:
+                    lo_i = 0
+                if lo_i > len(pcm) - 2:
+                    lo_i = len(pcm) - 2
+                hi_i: i64 = lo_i + 1
+                lo: i64 = i64(pcm[lo_i])
+                hi: i64 = i64(pcm[hi_i])
+                v: i64 = lo | (hi << 8)
+                if v >= 32768:
+                    v = v - 65536
+                acc = acc + v
+            if acc < -2097152:
+                acc = -2097152
+            if acc > 2097152:
+                acc = 2097152
+            # Exact Python floor division (//) for possibly negative acc and positive step
+            avg: i64 = acc // step
+            if avg < -2097152:
+                avg = -2097152
+            if avg > 2097152:
+                avg = 2097152
+            if acc < 0:
+                rem: i64 = acc - avg * step
+                if rem != 0:
+                    avg = avg - 1
+            if avg < -32768:
+                avg = -32768
+            if avg > 32767:
+                avg = 32767
+            uv: i64 = avg
+            if uv < 0:
+                uv = uv + 65536
+            out_lo_i: i64 = o_c * 2
+            if out_lo_i < 0:
+                out_lo_i = 0
+            if out_lo_i > len(out_pcm) - 2:
+                out_lo_i = len(out_pcm) - 2
+            out_hi_i: i64 = out_lo_i + 1
+            out_pcm[out_lo_i] = u8(uv & 255)
+            out_pcm[out_hi_i] = u8((uv >> 8) & 255)
+        return n_out
+
+    return stdlib_pcm16_stream_box_downsample_u8
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_stream_linear_resample_u8() -> Any:
+    """Verified stateful s16le mono linear resampler (truncation + exact phase carry).
+
+    Matches ``pos = pos0; while pos < n_in - 1: int(d[i] + (d[i+1]-d[i])*frac); pos += ratio``.
+    Writes the exact iterative final ``pos`` into ``out_pos[0]`` to eliminate drift.
+    """
+    @verified
+    def stdlib_pcm16_stream_linear_resample_u8(
+        pcm: Slice[u8],
+        n_in: i64,
+        pos0: f64,
+        ratio: f64,
+        max_out: i64,
+        out_pcm: MutSlice[u8],
+        out_pos: MutSlice[f64],
+    ) -> i64:
+        requires(len(pcm) >= 4)
+        requires(len(pcm) <= 100000000)
+        requires(n_in >= 2)
+        requires(n_in <= 50000000)
+        requires(len(pcm) >= n_in * 2)
+        requires(pos0 >= 0.0)
+        requires(pos0 <= 50000000.0)
+        requires(ratio > 0.0)
+        requires(ratio <= 1000.0)
+        requires(max_out >= 1)
+        requires(max_out <= 50000000)
+        requires(len(out_pcm) >= max_out * 2)
+        requires(len(out_pos) >= 1)
+        ensures(result >= 0)
+        ensures(result <= max_out)
+        last: f64 = f64(n_in - 1)
+        pos: f64 = pos0
+        written: i64 = 0
+        while written < max_out and pos < last:
+            i0: i64 = i64(pos)
+            if i0 < 0:
+                i0 = 0
+            if i0 > n_in - 2:
+                i0 = n_in - 2
+            i1: i64 = i0 + 1
+            frac: f64 = pos - f64(i0)
+            p0: i64 = i0 * 2
+            if p0 < 0:
+                p0 = 0
+            if p0 > len(pcm) - 2:
+                p0 = len(pcm) - 2
+            p1: i64 = i1 * 2
+            if p1 < 0:
+                p1 = 0
+            if p1 > len(pcm) - 2:
+                p1 = len(pcm) - 2
+            s0: i64 = i64(pcm[p0]) | (i64(pcm[p0 + 1]) << 8)
+            if s0 >= 32768:
+                s0 = s0 - 65536
+            if s0 < -32768:
+                s0 = -32768
+            if s0 > 32767:
+                s0 = 32767
+            s1: i64 = i64(pcm[p1]) | (i64(pcm[p1 + 1]) << 8)
+            if s1 >= 32768:
+                s1 = s1 - 65536
+            if s1 < -32768:
+                s1 = -32768
+            if s1 > 32767:
+                s1 = 32767
+            val_f: f64 = f64(s0) + f64(s1 - s0) * frac
+            val: i64 = i64(val_f)
+            if val < -32768:
+                val = -32768
+            if val > 32767:
+                val = 32767
+            uv: i64 = val
+            if uv < 0:
+                uv = uv + 65536
+            out_lo_i: i64 = written * 2
+            if out_lo_i < 0:
+                out_lo_i = 0
+            if out_lo_i > len(out_pcm) - 2:
+                out_lo_i = len(out_pcm) - 2
+            out_pcm[out_lo_i] = u8(uv & 255)
+            out_pcm[out_lo_i + 1] = u8((uv >> 8) & 255)
+            written = written + 1
+            pos = pos + ratio
+        out_pos[0] = pos
+        return written
+
+    return stdlib_pcm16_stream_linear_resample_u8
+
+
+def pcm16_stream_resample_u8(
+    pcm: bytes | bytearray | memoryview,
+    carry: bytes,
+    src_rate: int,
+    dst_rate: int,
+    pos: float = 0.0,
+) -> PyTuple[bytes, bytes, float]:
+    """Stateful s16le mono streaming resampler matching ``Resampler.__call__``.
+
+    Returns ``(out_pcm_bytes, new_carry_bytes, new_pos)`` with exact parity for
+    both integer box-average downsampling and fractional linear interpolation.
+    """
+    if src_rate <= 0 or dst_rate <= 0:
+        raise ValueError(f"src_rate and dst_rate must be positive, got {src_rate} -> {dst_rate}")
+    if src_rate == dst_rate or not pcm:
+        return bytes(pcm), carry, pos
+    if isinstance(pcm, memoryview):
+        pcm = pcm.cast("B")
+    sample_bytes = len(pcm) - (len(pcm) % 2)
+    if sample_bytes == 0:
+        return b"", carry, pos
+    data = carry + (bytes(pcm[:sample_bytes]) if not isinstance(pcm, bytes) or sample_bytes != len(pcm) else pcm)
+    n_in = len(data) // 2
+    if n_in == 0:
+        return b"", data, pos
+    if src_rate % dst_rate == 0:
+        step = src_rate // dst_rate
+        n_out = n_in // step
+        if n_out == 0:
+            return b"", data, 0.0
+        usable_bytes = n_out * step * 2
+        if np is not None:
+            src_arr = np.frombuffer(data, dtype=np.uint8, count=usable_bytes)
+            out_arr = np.empty(n_out * 2, dtype=np.uint8)
+            get_pcm16_stream_box_downsample_u8()(src_arr, step, n_out, out_arr)
+            return out_arr.tobytes(), data[usable_bytes:], 0.0
+        out_ba = bytearray(n_out * 2)
+        get_pcm16_stream_box_downsample_u8()(bytearray(data[:usable_bytes]), step, n_out, out_ba)
+        return bytes(out_ba), data[usable_bytes:], 0.0
+    if n_in < 2:
+        return b"", data, pos
+    ratio = src_rate / dst_rate
+    last = float(n_in - 1)
+    if pos >= last:
+        keep = int(pos)
+        return b"", data[keep * 2:], pos - keep
+    max_out = int((last - pos) / ratio) + 4
+    if np is not None:
+        src_arr = np.frombuffer(data, dtype=np.uint8, count=n_in * 2)
+        out_arr = np.empty(max_out * 2, dtype=np.uint8)
+        out_pos = np.empty(1, dtype=np.float64)
+        written = int(get_pcm16_stream_linear_resample_u8()(src_arr, n_in, float(pos), float(ratio), max_out, out_arr, out_pos))
+        new_pos = float(out_pos[0])
+        keep = int(new_pos)
+        return out_arr[:written * 2].tobytes(), data[keep * 2:], new_pos - keep
+    out_ba = bytearray(max_out * 2)
+    out_pos_p = array("d", [0.0])
+    written = int(get_pcm16_stream_linear_resample_u8()(bytearray(data[:n_in * 2]), n_in, float(pos), float(ratio), max_out, out_ba, out_pos_p))
+    new_pos = float(out_pos_p[0])
+    keep = int(new_pos)
+    return bytes(out_ba[:written * 2]), data[keep * 2:], new_pos - keep
+
+
 __all__ = [
     "get_pcm_clamp_f32",
+    "get_pcm16_stream_box_downsample_u8",
+    "get_pcm16_stream_linear_resample_u8",
+    "pcm16_stream_resample_u8",
     "get_preemphasis_f32",
     "get_rms_sumsq_f32",
     "get_silence_trim_bounds_f32",
