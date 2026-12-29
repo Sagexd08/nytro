@@ -35,7 +35,7 @@ import threading
 import time
 from typing import Any, Dict, Generic, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 # Explicit API stability tiers (`stable` | `experimental` | `internal`)
 STABILITY_TIERS: Dict[str, str] = {
@@ -125,6 +125,21 @@ def f32_to_u32(x: float) -> int:
 def u32_to_f32(u: int) -> float:
     """Exact IEEE-754 uint32 -> float32 bitcast."""
     return float(struct.unpack("<f", struct.pack("<I", int(u) & 0xFFFFFFFF))[0])
+
+
+def fp8_e4m3_to_f32(b: int) -> float:
+    """Exact OCP / NVIDIA FP8 E4M3FN byte -> IEEE-754 float32 decoder."""
+    u = int(b) & 0xFF
+    s = (u >> 7) & 1
+    e = (u >> 3) & 0xF
+    m = u & 0x7
+    if e == 0:
+        v = float(m) * (1.0 / 512.0)
+        return -v if s else v
+    if e == 15 and m == 7:
+        return float("nan")
+    bits = (s << 31) | ((e + 120) << 23) | (m << 20)
+    return float(struct.unpack("<f", struct.pack("<I", bits))[0])
 
 
 def ushr(x: int, s: int) -> int:
