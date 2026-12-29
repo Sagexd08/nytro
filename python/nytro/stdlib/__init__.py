@@ -6,6 +6,7 @@ Zero-proof Level-1 drop-in verified kernels across all 4 Nytro verticals:
   - `nytro.stdlib.codecs`  — `crc32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`
   - `nytro.stdlib.data`    — `nullable_sum_count`, `nullable_zscore`, `string_ascii_upper`, `ArrowColumn`
   - `nytro.stdlib.stats`   — `all_finite_f64`, `percentiles_f64`, `top_k_f32`
+  - `nytro.stdlib.audio`   — `pcm_clamp_f32`, `preemphasis_f32`, `rms_energy_f32`, `silence_trim_bounds_f32`
 
 Every kernel is compiled once, cached with `.abi3.so.sha256`, and independently audited by
 `nytro-check` (`witnesses_bound=true`) before execution.
@@ -15,7 +16,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import byteops, codecs, data, finance, ml, risk, stats
+from . import audio, byteops, codecs, data, finance, ml, risk, stats
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -93,7 +94,13 @@ def catalog() -> Dict[str, list[str]]:
         "codecs": ["crc32", "validate_utf8", "tokenize_json", "deflate_decode_fixed", "scan_protobuf"],
         "data": ["nullable_sum_count", "nullable_zscore", "string_ascii_upper"],
         "stats": ["all_finite_f64", "percentiles_f64", "top_k_f32"],
+        "audio": [
+            "pcm_clamp_f32",
+            "preemphasis_f32",
+            "rms_energy_f32",
+            "silence_trim_bounds_f32",
+        ],
     }
 
 
-__all__ = ["byteops", "ml", "finance", "risk", "codecs", "data", "stats", "verify_stdlib", "catalog"]
+__all__ = ["audio", "byteops", "ml", "finance", "risk", "codecs", "data", "stats", "verify_stdlib", "catalog"]
