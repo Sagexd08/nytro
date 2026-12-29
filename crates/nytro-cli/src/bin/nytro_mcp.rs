@@ -20,7 +20,7 @@ use nytro_cli::{
 };
 
 const SERVER_NAME: &str = "nytro-mcp";
-const SERVER_VERSION: &str = "3.1.0";
+const SERVER_VERSION: &str = "3.4.0";
 const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
@@ -941,7 +941,7 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                     );
                 }
             }
-            if let Err(e) = fs::write(&py_tmp, &src) {
+            if let Err(e) = nytro_cli::cas::write_file_atomic(&py_tmp, src.as_bytes()) {
                 return (true, format!("{{\"status\":\"IO_ERROR\",\"message\":\"{}\"}}", json_esc(&e.to_string())));
             }
             if emit_c_lib || emit_rust_crate || emit_header_only {

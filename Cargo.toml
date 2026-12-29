@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "3.1.0"
+version = "3.4.0"
 edition = "2024"
 license-file = "LICENSE"
 
@@ -15,3 +15,4 @@ license-file = "LICENSE"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+strip = "symbols"

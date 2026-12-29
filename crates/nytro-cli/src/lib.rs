@@ -396,7 +396,11 @@ pub fn compile_python_file_with_options(
     let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
     let smt2_path = out_dir.join(format!("{module_name}.smt2"));
     let so_path = out_dir.join(format!("{module_name}.{ext_suffix}"));
-    let so_tmp = out_dir.join(format!("{module_name}.{ext_suffix}.tmp.{}", std::process::id()));
+    let so_tmp = out_dir.join(format!(
+        "{module_name}.{ext_suffix}.tmp.{}.{}",
+        std::process::id(),
+        cas::current_tid()
+    ));
 
     // Check zero-TCB content-addressed binary cache (replays proof cert & checks SHA-256)
     if let Some(ref key) = bin_cache_key {
@@ -409,15 +413,17 @@ pub fn compile_python_file_with_options(
             }
             fs::create_dir_all(out_dir)
                 .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
-            fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
-            fs::write(&cert_path, &hit.cert_text).map_err(|e| e.to_string())?;
-            fs::write(&smt2_path, &hit.smt2_text).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&pyvir_path, pyvir_text.as_bytes())
+                .map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&cert_path, hit.cert_text.as_bytes())
+                .map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&smt2_path, hit.smt2_text.as_bytes())
+                .map_err(|e| e.to_string())?;
             let lean_path = out_dir.join(format!("{module_name}.lean"));
             let lean_text =
                 codegen_lean4::emit_lean4_theorems(&module, &pyvir_sha256, &hit.cert_text);
-            fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
-            fs::write(&so_tmp, &hit.binary_bytes).map_err(|e| e.to_string())?;
-            replace_file_atomic(&so_tmp, &so_path)?;
+            cas::write_file_atomic(&lean_path, lean_text.as_bytes()).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&so_path, &hit.binary_bytes).map_err(|e| e.to_string())?;
             return Ok(BuildReport {
                 module_name,
                 backend,
@@ -483,12 +489,12 @@ pub fn compile_python_file_with_options(
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
 
-    fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
-    fs::write(&cert_path, &pyrcert_text).map_err(|e| e.to_string())?;
-    fs::write(&smt2_path, &smt2_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&pyvir_path, pyvir_text.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&cert_path, pyrcert_text.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&smt2_path, smt2_text.as_bytes()).map_err(|e| e.to_string())?;
     let lean_path = out_dir.join(format!("{module_name}.lean"));
     let lean_text = codegen_lean4::emit_lean4_theorems(&module, &pyvir_sha256, &pyrcert_text);
-    fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&lean_path, lean_text.as_bytes()).map_err(|e| e.to_string())?;
 
     let simd_loops_certified = verified_opt
         .as_ref()
@@ -535,7 +541,7 @@ pub fn compile_python_file_with_options(
                 &cert_fname,
                 Some(&c_kernels),
             );
-            fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&c_path, c_src.as_bytes()).map_err(|e| e.to_string())?;
 
             if is_msvc_compiler(&cc_bin) {
                 invoke_msvc_shared_build(
@@ -574,7 +580,7 @@ pub fn compile_python_file_with_options(
                 }
                 cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
                 if !cfg!(target_os = "macos") {
-                    cc_cmd.args(["-lpthread"]);
+                    cc_cmd.args(["-lpthread", "-ldl"]);
                 }
                 let cc_out = cc_cmd
                     .arg("-o")
@@ -607,8 +613,8 @@ pub fn compile_python_file_with_options(
 
             let rs_path = out_dir.join(format!("{module_name}_kernels.rs"));
             let lib_path = out_dir.join(format!("lib{module_name}_kernels.a"));
-            fs::write(&rs_path, &rust_src).map_err(|e| e.to_string())?;
-            fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&rs_path, rust_src.as_bytes()).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&c_path, c_src.as_bytes()).map_err(|e| e.to_string())?;
 
             let mut rustc_cmd = Command::new("rustc");
             rustc_cmd.args([
@@ -706,7 +712,8 @@ pub fn compile_python_file_with_options(
                 &verified.pyvir_sha256,
             );
             let msl_path = out_dir.join(format!("{module_name}.metal"));
-            fs::write(&msl_path, &metal_bundle.metal_msl).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&msl_path, metal_bundle.metal_msl.as_bytes())
+                .map_err(|e| e.to_string())?;
 
             let shim_src = codegen_c_abi3::emit_c_abi3_shim_full(
                 &module,
@@ -720,7 +727,7 @@ pub fn compile_python_file_with_options(
             } else {
                 c_path.clone()
             };
-            fs::write(&src_path, &shim_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&src_path, shim_src.as_bytes()).map_err(|e| e.to_string())?;
 
             if is_msvc_compiler(&cc_bin) {
                 invoke_msvc_shared_build(
@@ -766,7 +773,7 @@ pub fn compile_python_file_with_options(
                 }
                 cc_cmd.arg("-I").arg(python_include).arg(&src_path).arg("-lm");
                 if !cfg!(target_os = "macos") {
-                    cc_cmd.args(["-lpthread"]);
+                    cc_cmd.args(["-lpthread", "-ldl"]);
                 }
                 let cc_out = cc_cmd
                     .arg("-o")
@@ -797,7 +804,8 @@ pub fn compile_python_file_with_options(
                 &verified.pyvir_sha256,
             );
             let ptx_path = out_dir.join(format!("{module_name}.ptx"));
-            fs::write(&ptx_path, &cuda_bundle.ptx_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&ptx_path, cuda_bundle.ptx_src.as_bytes())
+                .map_err(|e| e.to_string())?;
 
             let shim_src = codegen_c_abi3::emit_c_abi3_shim_with_cuda(
                 &module,
@@ -806,7 +814,7 @@ pub fn compile_python_file_with_options(
                 &c_kernels,
                 &cuda_bundle.c_runtime_and_dispatch,
             );
-            fs::write(&c_path, &shim_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&c_path, shim_src.as_bytes()).map_err(|e| e.to_string())?;
 
             if is_msvc_compiler(&cc_bin) {
                 invoke_msvc_shared_build(
@@ -1016,12 +1024,15 @@ pub fn compile_native_library_with_options(
     let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
     let smt2_path = out_dir.join(format!("{module_name}.smt2"));
     let lean_path = out_dir.join(format!("{module_name}.lean"));
-    fs::write(&pyvir_path, &verified.pyvir_text).map_err(|e| e.to_string())?;
-    fs::write(&cert_path, &verified.pyrcert_text).map_err(|e| e.to_string())?;
-    fs::write(&smt2_path, &verified.smt2_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&pyvir_path, verified.pyvir_text.as_bytes())
+        .map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&cert_path, verified.pyrcert_text.as_bytes())
+        .map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&smt2_path, verified.smt2_text.as_bytes())
+        .map_err(|e| e.to_string())?;
     let lean_text =
         codegen_lean4::emit_lean4_theorems(&module, &verified.pyvir_sha256, &verified.pyrcert_text);
-    fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&lean_path, lean_text.as_bytes()).map_err(|e| e.to_string())?;
 
     let empty_simd_loops = std::collections::HashSet::new();
     let effective_simd_loops = if strict_fp {
@@ -1136,10 +1147,10 @@ pub fn compile_native_library_with_options(
     let pkgconfig_path = out_dir.join(format!("nytro-{module_name}.pc"));
     let manifest_path = out_dir.join(format!("{module_name}.native-manifest.json"));
 
-    fs::write(&header_path, &header_src).map_err(|e| e.to_string())?;
-    fs::write(&c_source_path, &c_src).map_err(|e| e.to_string())?;
-    fs::write(&cmake_path, &cmake_src).map_err(|e| e.to_string())?;
-    fs::write(&pkgconfig_path, &pc_src).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&header_path, header_src.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&c_source_path, c_src.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&cmake_path, cmake_src.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&pkgconfig_path, pc_src.as_bytes()).map_err(|e| e.to_string())?;
 
     let portable_mode = env::var("NYTRO_PORTABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1540,7 +1551,7 @@ pub fn compile_native_library_with_options(
     let manifest_json = format!(
         "{{\n\
          \x20 \"schema\": \"nytro.native_lib.v1\",\n\
-         \x20 \"version\": \"3.1.0\",\n\
+         \x20 \"version\": \"3.4.0\",\n\
          \x20 \"module\": \"{module_name}\",\n\
          \x20 \"backend\": \"{}\",\n\
          \x20 \"toolchain\": \"{toolchain}\",\n\
@@ -1774,5 +1785,153 @@ def good_mul_ge(x: Slice[f32], rows: i64, cols: i64) -> f32:
             nytro_checker::verify_certificate(&tampered, Some(&pyvir_text)).is_err(),
             "384 KiB nytro-checker TCB must reject tampered mul_ge witness len_x=3 < 2*2"
         );
+    }
+
+    #[test]
+    fn track_b_soundness_holes_and_fast_dlpack_abi3_seam() {
+        let py = r#"
+from nytro import verified, Slice, MutSlice, f16, bf16, u8, i8, i16, u16, u32, u64, i64, requires, finite, all_in, prange
+
+@verified
+def check_f16_bf16_and_all_in(
+    a: Slice[f16],
+    b: Slice[bf16],
+    idx_u8: Slice[u8],
+    idx_i8: Slice[i8],
+    idx_u16: Slice[u16],
+    idx_u64: Slice[u64],
+    out: MutSlice[i16],
+) -> i64:
+    requires(len(a) >= 1 and len(b) == len(a) and len(out) == len(a))
+    requires(len(idx_u8) == len(a) and len(idx_i8) == len(a))
+    requires(len(idx_u16) == len(a) and len(idx_u64) == len(a))
+    requires(finite(a))
+    requires(finite(b))
+    requires(all_in(idx_u8, 0, 10))
+    requires(all_in(idx_i8, 0, 10))
+    requires(all_in(idx_u16, 0, 100))
+    requires(all_in(idx_u64, 0, 1000))
+    for i in prange(0, len(a)):
+        out[i] = i16(idx_u8[i] + idx_i8[i])
+    return len(a)
+"#;
+        let mut m = frontend::parse_python_module("soundness_mod", py).expect("parse");
+        let ae = aegraph::optimize_module(&mut m);
+        let v = verifier::verify_module_with_aegraph(&m, Some(&ae)).expect("verify");
+        let pyvir = m.to_canonical_pyvir();
+        nytro_checker::verify_certificate(&v.pyrcert_text, Some(&pyvir))
+            .expect("nytro-checker must audit new dtypes");
+
+        let c_kernels = codegen_c_kernels::emit_c_kernels_module(&m, &v.fn_var_types, &v.simd_reducible_loops);
+        let abi3 = codegen_c_abi3::emit_c_abi3_shim_with_backend(&m, &v.pyvir_sha256, "test.pyrcert", Some(&c_kernels));
+        // Soundness Hole #1: runtime finite checks for f16 & bf16
+        assert!(abi3.contains("pyr_any_nonfinite_f16(h_0.ptr, h_0.len)"), "missing f16 finite check");
+        assert!(abi3.contains("pyr_any_nonfinite_bf16(h_1.ptr, h_1.len)"), "missing bf16 finite check");
+        // Soundness Hole #2: runtime all_in checks for u8, i8, u16, u64
+        assert!(abi3.contains("const uint8_t *_p = (const uint8_t *)h_2.ptr"), "missing u8 all_in check");
+        assert!(abi3.contains("const int8_t *_p = (const int8_t *)h_3.ptr"), "missing i8 all_in check");
+        assert!(abi3.contains("const uint16_t *_p = (const uint16_t *)h_4.ptr"), "missing u16 all_in check");
+        assert!(abi3.contains("const uint64_t *_p = (const uint64_t *)h_5.ptr"), "missing u64 all_in check");
+        // Fast-path PyObject_CheckBuffer before PyObject_GetBuffer
+        assert!(abi3.contains("PyObject_CheckBuffer(obj)"), "missing PyObject_CheckBuffer fast path");
+        // Conditional prange GIL release (must NOT be unconditional `if (1)`)
+        assert!(!abi3.contains("if (1) {\n        PyThreadState *_save"), "prange GIL release must be conditional on total_bytes >= 65536");
+        assert!(abi3.contains("if (total_bytes >= 65536)"), "missing conditional GIL release");
+    }
+
+    #[test]
+    fn track_b_disjunctive_or_clamp_and_new_builtins() {
+        let py = r#"
+from nytro import verified, Slice, MutSlice, f32, u32, i64, requires, isfinite, isnan, isinf, f32_to_u32, u32_to_f32
+
+@verified
+def clamp_and_mask(
+    logits: Slice[f32],
+    bins: Slice[i64],
+    mask: MutSlice[bool],
+    bits_out: MutSlice[u32],
+    rt_out: MutSlice[f32],
+) -> i64:
+    requires(len(logits) >= 1)
+    requires(len(bins) == len(logits))
+    requires(len(mask) == len(logits))
+    requires(len(bits_out) == len(logits))
+    requires(len(rt_out) == len(logits))
+    n: i64 = len(logits)
+    cnt: i64 = 0
+    for i in range(0, n):
+        b: i64 = bins[i]
+        if b < 0 or b >= n:
+            b = n - 1
+        v: f32 = logits[b]
+        ok: bool = isfinite(v) and (not isnan(v)) and (not isinf(v))
+        mask[i] = ok
+        u: u32 = f32_to_u32(v)
+        bits_out[i] = u
+        rt_out[i] = u32_to_f32(u)
+        if ok:
+            cnt = cnt + 1
+    return cnt
+"#;
+        let mut m = frontend::parse_python_module("clamp_mask_mod", py).expect("parse");
+        let ae = aegraph::optimize_module(&mut m);
+        let v = verifier::verify_module_with_aegraph(&m, Some(&ae))
+            .expect("verifier must accept disjunctive `or` clamp + isfinite/isnan/isinf + bitcast + Slice[bool]");
+        let pyvir = m.to_canonical_pyvir();
+        let rep = nytro_checker::verify_certificate(&v.pyrcert_text, Some(&pyvir))
+            .expect("nytro-checker TCB must independently accept disjunctive `or` clamp + builtins");
+        assert!(rep.semantic_witnesses_bound);
+
+        let rs = codegen_rust::emit_rust_module(&m, &v.fn_var_types, &v.simd_reducible_loops);
+        assert!(rs.contains(".is_finite()") && rs.contains(".to_bits()") && rs.contains("f32::from_bits"));
+    }
+
+    #[test]
+    fn track_b_cuda_live_device_pointer_and_stream_interop_seam() {
+        let py = r#"
+from nytro import verified, Slice2D, MutSlice2D, Slice, f32, i64, rows, cols, requires, prange, sqrt
+
+@verified
+def rmsnorm_cuda_probe(x: Slice2D[f32], w: Slice[f32], out: MutSlice2D[f32], eps: f32) -> i64:
+    requires(rows(x) >= 1 and cols(x) >= 1)
+    requires(len(w) == cols(x) and rows(out) == rows(x) and cols(out) == cols(x))
+    requires(eps > 0.0)
+    r: i64 = rows(x)
+    c: i64 = cols(x)
+    for i in prange(0, r):
+        s: f32 = f32(0.0)
+        for j in range(0, c):
+            v: f32 = x[i, j]
+            s = s + v * v
+        inv: f32 = f32(1.0) / sqrt(s / f32(c) + eps)
+        for j in range(0, c):
+            out[i, j] = x[i, j] * inv * w[j]
+    return r
+"#;
+        let mut m = frontend::parse_python_module("cuda_interop_mod", py).expect("parse");
+        let ae = aegraph::optimize_module(&mut m);
+        let v = verifier::verify_module_with_aegraph(&m, Some(&ae)).expect("verify");
+        let c_kernels = codegen_c_kernels::emit_c_kernels_module_with_prefix(
+            &m,
+            &v.fn_var_types,
+            &v.simd_reducible_loops,
+            "nytro_cpu_fn_",
+        );
+        let cuda_bundle = codegen_cuda::emit_cuda_bundle(&m, &v.fn_var_types, &v.pyvir_sha256);
+        let abi3 = codegen_c_abi3::emit_c_abi3_shim_with_cuda(
+            &m,
+            &v.pyvir_sha256,
+            "cuda_interop_mod.pyrcert",
+            &c_kernels,
+            &cuda_bundle.c_runtime_and_dispatch,
+        );
+        assert!(abi3.contains("#define PYR_ACCEPT_CUDA_DLPACK 1"));
+        assert!(abi3.contains("if (dev_type == 2) return 1;"));
+        assert!(abi3.contains("__nytro_set_cuda_stream__"));
+        assert!(abi3.contains("pyr_cuda_set_active_stream"));
+        assert!(abi3.contains("pyr_cuda_active_stream(), _cu_args"));
+        assert!(abi3.contains("pyr_cuda_live_dev_register"));
+        assert!(abi3.contains("if (g_cuda_live_dev_all_device)"));
+        assert!(abi3.contains("if (pyr_cuda_is_live_dev_ptr(hptr))"));
     }
 }

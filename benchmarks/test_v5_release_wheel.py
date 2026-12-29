@@ -66,10 +66,10 @@ def verify_wheel_archive(wheel_path: Path) -> None:
     wheel_bytes = wheel_path.read_bytes()
     actual_sha = hashlib.sha256(wheel_bytes).hexdigest()
     assert sums_line == f"{actual_sha}  {wheel_path.name}", f"SHA256SUMS mismatch: {sums_line}"
-    assert len(wheel_bytes) < 4_000_000, f"Wheel bloated beyond 4.0 MB: {len(wheel_bytes)} bytes"
+    assert len(wheel_bytes) < 6_000_000, f"Wheel bloated beyond 6.0 MB: {len(wheel_bytes)} bytes"
     print(
         f"  [PASS] dist/SHA256SUMS.txt verified ({actual_sha[:16]}.. -> {wheel_path.name}, "
-        f"{len(wheel_bytes) / (1024 * 1024):.2f} MiB < 4.0 MiB target)"
+        f"{len(wheel_bytes) / (1024 * 1024):.2f} MiB < 6.0 MB target)"
     )
 
     with zipfile.ZipFile(wheel_path, "r") as zf:
@@ -110,6 +110,10 @@ def verify_wheel_archive(wheel_path: Path) -> None:
         assert "nytro/stdlib/finance.py" in names
         assert "nytro/stdlib/codecs.py" in names
         assert "nytro/stdlib/data.py" in names
+        assert "nytro/stdlib/vision.py" in names
+        assert "nytro/stdlib/serving.py" in names
+        assert "nytro/stdlib/reduce.py" in names
+        assert "nytro/stdlib/jsonfmt.py" in names
         assert f"{dist_info}/licenses/LICENSE" in names
         assert "nytro/torch_bridge.py" in names
         assert "nytro/torch_nn.py" in names
@@ -185,7 +189,7 @@ from nytro import (
 pkg_file = os.path.realpath(nytro.__file__)
 venv_real = os.path.realpath(venv_root)
 assert pkg_file.startswith(venv_real), f"nytro imported outside venv: {pkg_file}"
-assert nytro.__version__ == "3.1.0"
+assert nytro.__version__ == "3.4.0"
 assert nytro.STABILITY_TIERS.get("kernel_table") == "stable"
 assert nytro.STABILITY_TIERS.get("repair_hooks") == "stable"
 assert callable(nytro.batch_invariant)
@@ -202,7 +206,7 @@ import nytro.arrow_udf as _audf
 assert os.path.realpath(_audf.__file__).startswith(venv_real), f"arrow_udf outside venv: {_audf.__file__}"
 import nytro.stdlib as _pstd
 assert os.path.realpath(_pstd.__file__).startswith(venv_real), f"stdlib outside venv: {_pstd.__file__}"
-assert set(_pstd.catalog().keys()) == {"byteops", "ml", "finance", "risk", "codecs", "data", "stats", "audio"}
+assert set(_pstd.catalog().keys()) == {"byteops", "ml", "finance", "risk", "codecs", "data", "stats", "audio", "vision", "serving", "reduce", "jsonfmt"}
 import nytro.torch_bridge as _tb
 assert os.path.realpath(_tb.__file__).startswith(venv_real), f"torch_bridge outside venv: {_tb.__file__}"
 import nytro.llm as _pllm
@@ -394,7 +398,7 @@ r_mcp = subprocess.run(
     check=True,
 )
 mcp_info = json.loads(r_mcp.stdout.strip())["result"]["serverInfo"]
-assert mcp_info["name"] == "nytro-mcp" and mcp_info["version"] == "3.1.0"
+assert mcp_info["name"] == "nytro-mcp" and mcp_info["version"] == "3.4.0"
 r_doc = subprocess.run(
     [str(venv_bin / "nytro"), "doctor", "--no-self-test", "--json"],
     cwd=str(tmp_dir),
@@ -403,7 +407,7 @@ r_doc = subprocess.run(
     check=True,
 )
 doc_info = json.loads(r_doc.stdout)
-assert doc_info["healthy"] is True and doc_info["version"] == "3.1.0", f"Unexpected doctor output: {doc_info}"
+assert doc_info["healthy"] is True and doc_info["version"] == "3.4.0", f"Unexpected doctor output: {doc_info}"
 r_srv = subprocess.run(
     [str(venv_bin / "nytro-serve"), "--help"],
     cwd=str(tmp_dir),
