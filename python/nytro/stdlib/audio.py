@@ -6001,230 +6001,241 @@ def get_kaldi_fbank_lfr_cmvn_f32() -> Any:
         per_sig: i64 = 2 * n_sig
         for i in prange(0, t_chunk):
             base_t: i64 = (lfr_offset + i) * lfr_n - left_pad
+            prev_f_idx: i64 = -1
             for slot in range(0, lfr_m):
                 f_idx: i64 = base_t + slot
                 if f_idx < 0:
                     f_idx = 0
                 if f_idx >= total_frames:
                     f_idx = total_frames - 1
-                f_start: i64 = f_idx * frame_shift
-                if snip_edges == 0:
-                    f_start = f_start + half_shift - half_flen
-                done_load: i64 = 0
-                if f_start >= 0:
-                    if f_start + frame_len <= n_sig:
-                        mean_d: f64 = zero_d
+                need_compute: i64 = 1
+                if slot > 0 and f_idx == prev_f_idx:
+                    need_compute = 0
+                prev_f_idx = f_idx
+                if need_compute != 0:
+                    f_start: i64 = f_idx * frame_shift
+                    if snip_edges == 0:
+                        f_start = f_start + half_shift - half_flen
+                    done_load: i64 = 0
+                    if f_start >= 0:
+                        if f_start + frame_len <= n_sig:
+                            mean_d: f64 = zero_d
+                            if remove_dc != 0:
+                                sum_dc: f64 = 0.0
+                                for k in range(0, frame_len):
+                                    sum_dc = sum_dc + f64(samples[f_start + k])
+                                mean_d = sum_dc / f64(frame_len)
+                            prev_x: f64 = f64(samples[f_start]) - mean_d
+                            for k in range(0, frame_pairs):
+                                rev: i64 = i64(brev[k])
+                                j_e: i64 = k * 2
+                                j_o: i64 = j_e + 1
+                                if rev >= 0 and rev < h and j_o < frame_len:
+                                    xe: f64 = f64(samples[f_start + j_e]) - mean_d
+                                    xo: f64 = f64(samples[f_start + j_o]) - mean_d
+                                    work_re[i, rev] = (xe - preemph * prev_x) * window[j_e]
+                                    work_im[i, rev] = (xo - preemph * xe) * window[j_o]
+                                    prev_x = xo
+                            k_zero: i64 = frame_pairs
+                            if frame_pairs * 2 < frame_len:
+                                if frame_pairs < h:
+                                    rev_odd: i64 = i64(brev[frame_pairs])
+                                    j_last: i64 = frame_pairs * 2
+                                    if rev_odd >= 0 and rev_odd < h and j_last < frame_len:
+                                        xl: f64 = f64(samples[f_start + j_last]) - mean_d
+                                        work_re[i, rev_odd] = (xl - preemph * prev_x) * window[j_last]
+                                        work_im[i, rev_odd] = zero_d
+                                k_zero = frame_pairs + 1
+                            for k in range(k_zero, h):
+                                rev_z: i64 = i64(brev[k])
+                                if rev_z >= 0 and rev_z < h:
+                                    work_re[i, rev_z] = zero_d
+                                    work_im[i, rev_z] = zero_d
+                            done_load = 1
+                    if done_load == 0:
+                        mean_b: f64 = zero_d
                         if remove_dc != 0:
-                            sum_dc: f64 = 0.0
+                            sum_dcb: f64 = 0.0
                             for k in range(0, frame_len):
-                                sum_dc = sum_dc + f64(samples[f_start + k])
-                            mean_d = sum_dc / f64(frame_len)
-                        prev_x: f64 = f64(samples[f_start]) - mean_d
-                        for k in range(0, frame_pairs):
-                            rev: i64 = i64(brev[k])
-                            j_e: i64 = k * 2
-                            j_o: i64 = j_e + 1
-                            if rev >= 0 and rev < h and j_o < frame_len:
-                                xe: f64 = f64(samples[f_start + j_e]) - mean_d
-                                xo: f64 = f64(samples[f_start + j_o]) - mean_d
-                                work_re[i, rev] = (xe - preemph * prev_x) * window[j_e]
-                                work_im[i, rev] = (xo - preemph * xe) * window[j_o]
-                                prev_x = xo
-                        k_zero: i64 = frame_pairs
-                        if frame_pairs * 2 < frame_len:
-                            if frame_pairs < h:
-                                rev_odd: i64 = i64(brev[frame_pairs])
-                                j_last: i64 = frame_pairs * 2
-                                if rev_odd >= 0 and rev_odd < h and j_last < frame_len:
-                                    xl: f64 = f64(samples[f_start + j_last]) - mean_d
-                                    work_re[i, rev_odd] = (xl - preemph * prev_x) * window[j_last]
-                                    work_im[i, rev_odd] = zero_d
-                            k_zero = frame_pairs + 1
-                        for k in range(k_zero, h):
-                            rev_z: i64 = i64(brev[k])
-                            if rev_z >= 0 and rev_z < h:
-                                work_re[i, rev_z] = zero_d
-                                work_im[i, rev_z] = zero_d
-                        done_load = 1
-                if done_load == 0:
-                    mean_b: f64 = zero_d
-                    if remove_dc != 0:
-                        sum_dcb: f64 = 0.0
-                        for k in range(0, frame_len):
-                            sb: i64 = f_start + k
-                            if sb < 0 or sb >= n_sig:
-                                rmb: i64 = sb % per_sig
-                                if rmb < 0:
-                                    rmb = rmb + per_sig
-                                if rmb >= n_sig:
-                                    rmb = per_sig - 1 - rmb
-                                sb = rmb
-                            if sb < 0:
-                                sb = 0
-                            if sb >= n_sig:
-                                sb = n_sig - 1
-                            sum_dcb = sum_dcb + f64(samples[sb])
-                        mean_b = sum_dcb / f64(frame_len)
-                    s0: i64 = f_start
-                    if s0 < 0 or s0 >= n_sig:
-                        rm0: i64 = s0 % per_sig
-                        if rm0 < 0:
-                            rm0 = rm0 + per_sig
-                        if rm0 >= n_sig:
-                            rm0 = per_sig - 1 - rm0
-                        s0 = rm0
-                    if s0 < 0:
-                        s0 = 0
-                    if s0 >= n_sig:
-                        s0 = n_sig - 1
-                    prev_b: f64 = f64(samples[s0]) - mean_b
-                    for k in range(0, h):
-                        rev_b: i64 = i64(brev[k])
-                        if rev_b >= 0 and rev_b < h:
-                            j_eb: i64 = k * 2
-                            j_ob: i64 = j_eb + 1
-                            if j_ob < frame_len:
-                                se: i64 = f_start + j_eb
-                                if se < 0 or se >= n_sig:
-                                    rme: i64 = se % per_sig
-                                    if rme < 0:
-                                        rme = rme + per_sig
-                                    if rme >= n_sig:
-                                        rme = per_sig - 1 - rme
-                                    se = rme
-                                if se < 0:
-                                    se = 0
-                                if se >= n_sig:
-                                    se = n_sig - 1
-                                so: i64 = f_start + j_ob
-                                if so < 0 or so >= n_sig:
-                                    rmo: i64 = so % per_sig
-                                    if rmo < 0:
-                                        rmo = rmo + per_sig
-                                    if rmo >= n_sig:
-                                        rmo = per_sig - 1 - rmo
-                                    so = rmo
-                                if so < 0:
-                                    so = 0
-                                if so >= n_sig:
-                                    so = n_sig - 1
-                                xeb: f64 = f64(samples[se]) - mean_b
-                                xob: f64 = f64(samples[so]) - mean_b
-                                work_re[i, rev_b] = (xeb - preemph * prev_b) * window[j_eb]
-                                work_im[i, rev_b] = (xob - preemph * xeb) * window[j_ob]
-                                prev_b = xob
-                            elif j_eb < frame_len:
-                                se2: i64 = f_start + j_eb
-                                if se2 < 0 or se2 >= n_sig:
-                                    rme2: i64 = se2 % per_sig
-                                    if rme2 < 0:
-                                        rme2 = rme2 + per_sig
-                                    if rme2 >= n_sig:
-                                        rme2 = per_sig - 1 - rme2
-                                    se2 = rme2
-                                if se2 < 0:
-                                    se2 = 0
-                                if se2 >= n_sig:
-                                    se2 = n_sig - 1
-                                xeb2: f64 = f64(samples[se2]) - mean_b
-                                work_re[i, rev_b] = (xeb2 - preemph * prev_b) * window[j_eb]
-                                work_im[i, rev_b] = zero_d
-                                prev_b = xeb2
-                            else:
-                                work_re[i, rev_b] = zero_d
-                                work_im[i, rev_b] = zero_d
-                # Radix-4 Stage 0 & Stage 1 (zero multiplies)
-                for q in range(0, n_quads):
-                    base0: i64 = q * 4
-                    if base0 + 3 < h:
-                        w0r: f64 = work_re[i, base0]
-                        w0i: f64 = work_im[i, base0]
-                        w1r: f64 = work_re[i, base0 + 1]
-                        w1i: f64 = work_im[i, base0 + 1]
-                        w2r: f64 = work_re[i, base0 + 2]
-                        w2i: f64 = work_im[i, base0 + 2]
-                        w3r: f64 = work_re[i, base0 + 3]
-                        w3i: f64 = work_im[i, base0 + 3]
-                        t0r: f64 = w0r + w1r
-                        t0i: f64 = w0i + w1i
-                        t1r: f64 = w0r - w1r
-                        t1i: f64 = w0i - w1i
-                        t2r: f64 = w2r + w3r
-                        t2i: f64 = w2i + w3i
-                        t3r: f64 = w2r - w3r
-                        t3i: f64 = w2i - w3i
-                        work_re[i, base0] = t0r + t2r
-                        work_im[i, base0] = t0i + t2i
-                        work_re[i, base0 + 2] = t0r - t2r
-                        work_im[i, base0 + 2] = t0i - t2i
-                        work_re[i, base0 + 1] = t1r + t3i
-                        work_im[i, base0 + 1] = t1i - t3r
-                        work_re[i, base0 + 3] = t1r - t3i
-                        work_im[i, base0 + 3] = t1i + t3r
-                # Unit-stride Cooley-Tukey stages s = 2 .. log2_h - 1
-                for s in range(2, log2_h):
-                    half: i64 = 1 << s
-                    step: i64 = half * 2
-                    n_blocks: i64 = h >> (s + 1)
-                    if half + half <= h and half + half <= padded_n:
-                        for blk in range(0, n_blocks):
-                            base: i64 = blk * step
-                            base_hi: i64 = base + half
-                            if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
-                                for j in range(0, half):
-                                    c: f64 = cos_tw[half + j]
-                                    sn: f64 = sin_tw[half + j]
-                                    br: f64 = work_re[i, base_hi + j]
-                                    bi: f64 = work_im[i, base_hi + j]
-                                    vr: f64 = br * c + bi * sn
-                                    vi: f64 = bi * c - br * sn
-                                    ar: f64 = work_re[i, base + j]
-                                    ai: f64 = work_im[i, base + j]
-                                    work_re[i, base + j] = ar + vr
-                                    work_im[i, base + j] = ai + vi
-                                    work_re[i, base_hi + j] = ar - vr
-                                    work_im[i, base_hi + j] = ai - vi
-                # Fused real-FFT unpack -> power spectrum in work_re[i, 0..h]
-                z0r: f64 = work_re[i, 0]
-                z0i: f64 = work_im[i, 0]
-                dc: f64 = z0r + z0i
-                nyq: f64 = z0r - z0i
-                work_re[i, 0] = dc * dc
-                work_re[i, h] = nyq * nyq
-                for k in range(1, half_h + 1):
-                    hk: i64 = h - k
-                    twk: i64 = h + k
-                    if k < h and hk >= 1 and hk < h and twk < padded_n:
-                        zkr: f64 = work_re[i, k]
-                        zki: f64 = work_im[i, k]
-                        zhr: f64 = work_re[i, hk]
-                        zhi: f64 = work_im[i, hk]
-                        er: f64 = half_d * (zkr + zhr)
-                        ei: f64 = half_d * (zki - zhi)
-                        or_: f64 = half_d * (zki + zhi)
-                        oi: f64 = half_d * (zhr - zkr)
-                        ck: f64 = cos_tw[twk]
-                        sk: f64 = sin_tw[twk]
-                        tr: f64 = ck * or_ + sk * oi
-                        ti: f64 = ck * oi - sk * or_
-                        rk1: f64 = er + tr
-                        ik1: f64 = ei + ti
-                        rk2: f64 = er - tr
-                        ik2: f64 = ti - ei
-                        work_re[i, k] = rk1 * rk1 + ik1 * ik1
-                        work_re[i, hk] = rk2 * rk2 + ik2 * ik2
+                                sb: i64 = f_start + k
+                                if sb < 0 or sb >= n_sig:
+                                    rmb: i64 = sb % per_sig
+                                    if rmb < 0:
+                                        rmb = rmb + per_sig
+                                    if rmb >= n_sig:
+                                        rmb = per_sig - 1 - rmb
+                                    sb = rmb
+                                if sb < 0:
+                                    sb = 0
+                                if sb >= n_sig:
+                                    sb = n_sig - 1
+                                sum_dcb = sum_dcb + f64(samples[sb])
+                            mean_b = sum_dcb / f64(frame_len)
+                        s0: i64 = f_start
+                        if s0 < 0 or s0 >= n_sig:
+                            rm0: i64 = s0 % per_sig
+                            if rm0 < 0:
+                                rm0 = rm0 + per_sig
+                            if rm0 >= n_sig:
+                                rm0 = per_sig - 1 - rm0
+                            s0 = rm0
+                        if s0 < 0:
+                            s0 = 0
+                        if s0 >= n_sig:
+                            s0 = n_sig - 1
+                        prev_b: f64 = f64(samples[s0]) - mean_b
+                        for k in range(0, h):
+                            rev_b: i64 = i64(brev[k])
+                            if rev_b >= 0 and rev_b < h:
+                                j_eb: i64 = k * 2
+                                j_ob: i64 = j_eb + 1
+                                if j_ob < frame_len:
+                                    se: i64 = f_start + j_eb
+                                    if se < 0 or se >= n_sig:
+                                        rme: i64 = se % per_sig
+                                        if rme < 0:
+                                            rme = rme + per_sig
+                                        if rme >= n_sig:
+                                            rme = per_sig - 1 - rme
+                                        se = rme
+                                    if se < 0:
+                                        se = 0
+                                    if se >= n_sig:
+                                        se = n_sig - 1
+                                    so: i64 = f_start + j_ob
+                                    if so < 0 or so >= n_sig:
+                                        rmo: i64 = so % per_sig
+                                        if rmo < 0:
+                                            rmo = rmo + per_sig
+                                        if rmo >= n_sig:
+                                            rmo = per_sig - 1 - rmo
+                                        so = rmo
+                                    if so < 0:
+                                        so = 0
+                                    if so >= n_sig:
+                                        so = n_sig - 1
+                                    xeb: f64 = f64(samples[se]) - mean_b
+                                    xob: f64 = f64(samples[so]) - mean_b
+                                    work_re[i, rev_b] = (xeb - preemph * prev_b) * window[j_eb]
+                                    work_im[i, rev_b] = (xob - preemph * xeb) * window[j_ob]
+                                    prev_b = xob
+                                elif j_eb < frame_len:
+                                    se2: i64 = f_start + j_eb
+                                    if se2 < 0 or se2 >= n_sig:
+                                        rme2: i64 = se2 % per_sig
+                                        if rme2 < 0:
+                                            rme2 = rme2 + per_sig
+                                        if rme2 >= n_sig:
+                                            rme2 = per_sig - 1 - rme2
+                                        se2 = rme2
+                                    if se2 < 0:
+                                        se2 = 0
+                                    if se2 >= n_sig:
+                                        se2 = n_sig - 1
+                                    xeb2: f64 = f64(samples[se2]) - mean_b
+                                    work_re[i, rev_b] = (xeb2 - preemph * prev_b) * window[j_eb]
+                                    work_im[i, rev_b] = zero_d
+                                    prev_b = xeb2
+                                else:
+                                    work_re[i, rev_b] = zero_d
+                                    work_im[i, rev_b] = zero_d
+                    # Radix-4 Stage 0 & Stage 1 (zero multiplies)
+                    for q in range(0, n_quads):
+                        base0: i64 = q * 4
+                        if base0 + 3 < h:
+                            w0r: f64 = work_re[i, base0]
+                            w0i: f64 = work_im[i, base0]
+                            w1r: f64 = work_re[i, base0 + 1]
+                            w1i: f64 = work_im[i, base0 + 1]
+                            w2r: f64 = work_re[i, base0 + 2]
+                            w2i: f64 = work_im[i, base0 + 2]
+                            w3r: f64 = work_re[i, base0 + 3]
+                            w3i: f64 = work_im[i, base0 + 3]
+                            t0r: f64 = w0r + w1r
+                            t0i: f64 = w0i + w1i
+                            t1r: f64 = w0r - w1r
+                            t1i: f64 = w0i - w1i
+                            t2r: f64 = w2r + w3r
+                            t2i: f64 = w2i + w3i
+                            t3r: f64 = w2r - w3r
+                            t3i: f64 = w2i - w3i
+                            work_re[i, base0] = t0r + t2r
+                            work_im[i, base0] = t0i + t2i
+                            work_re[i, base0 + 2] = t0r - t2r
+                            work_im[i, base0 + 2] = t0i - t2i
+                            work_re[i, base0 + 1] = t1r + t3i
+                            work_im[i, base0 + 1] = t1i - t3r
+                            work_re[i, base0 + 3] = t1r - t3i
+                            work_im[i, base0 + 3] = t1i + t3r
+                    # Unit-stride Cooley-Tukey stages s = 2 .. log2_h - 1
+                    for s in range(2, log2_h):
+                        half: i64 = 1 << s
+                        step: i64 = half * 2
+                        n_blocks: i64 = h >> (s + 1)
+                        if half + half <= h and half + half <= padded_n:
+                            for blk in range(0, n_blocks):
+                                base: i64 = blk * step
+                                base_hi: i64 = base + half
+                                if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                                    for j in range(0, half):
+                                        c: f64 = cos_tw[half + j]
+                                        sn: f64 = sin_tw[half + j]
+                                        br: f64 = work_re[i, base_hi + j]
+                                        bi: f64 = work_im[i, base_hi + j]
+                                        vr: f64 = br * c + bi * sn
+                                        vi: f64 = bi * c - br * sn
+                                        ar: f64 = work_re[i, base + j]
+                                        ai: f64 = work_im[i, base + j]
+                                        work_re[i, base + j] = ar + vr
+                                        work_im[i, base + j] = ai + vi
+                                        work_re[i, base_hi + j] = ar - vr
+                                        work_im[i, base_hi + j] = ai - vi
+                    # Fused real-FFT unpack -> power spectrum in work_re[i, 0..h]
+                    z0r: f64 = work_re[i, 0]
+                    z0i: f64 = work_im[i, 0]
+                    dc: f64 = z0r + z0i
+                    nyq: f64 = z0r - z0i
+                    work_re[i, 0] = dc * dc
+                    work_re[i, h] = nyq * nyq
+                    for k in range(1, half_h + 1):
+                        hk: i64 = h - k
+                        twk: i64 = h + k
+                        if k < h and hk >= 1 and hk < h and twk < padded_n:
+                            zkr: f64 = work_re[i, k]
+                            zki: f64 = work_im[i, k]
+                            zhr: f64 = work_re[i, hk]
+                            zhi: f64 = work_im[i, hk]
+                            er: f64 = half_d * (zkr + zhr)
+                            ei: f64 = half_d * (zki - zhi)
+                            or_: f64 = half_d * (zki + zhi)
+                            oi: f64 = half_d * (zhr - zkr)
+                            ck: f64 = cos_tw[twk]
+                            sk: f64 = sin_tw[twk]
+                            tr: f64 = ck * or_ + sk * oi
+                            ti: f64 = ck * oi - sk * or_
+                            rk1: f64 = er + tr
+                            ik1: f64 = ei + ti
+                            rk2: f64 = er - tr
+                            ik2: f64 = ti - ei
+                            work_re[i, k] = rk1 * rk1 + ik1 * ik1
+                            work_re[i, hk] = rk2 * rk2 + ik2 * ik2
                 # Fused sparse HTK Mel projection + ln floor + affine CMVN directly into out
                 col_base: i64 = slot * n_mels
                 for m in range(0, n_mels):
-                    lo_m: i64 = i64(b_lo[m])
-                    hi_m: i64 = i64(b_hi[m])
-                    acc: f64 = zero_d
-                    if lo_m >= 0 and hi_m <= n_bins and lo_m < hi_m:
-                        for b in range(lo_m, hi_m):
-                            acc = acc + work_re[i, b] * mel_fb_t[m, b]
                     fb_val: f32 = log_floor_val
-                    if acc > 0.0 and acc > energy_floor:
-                        fb_val = f32(log(acc))
+                    if need_compute == 0 and m < h:
+                        fb_val = f32(work_im[i, m])
+                    else:
+                        lo_m: i64 = i64(b_lo[m])
+                        hi_m: i64 = i64(b_hi[m])
+                        acc: f64 = zero_d
+                        if lo_m >= 0 and hi_m <= n_bins and lo_m < hi_m:
+                            for b in range(lo_m, hi_m):
+                                acc = acc + work_re[i, b] * mel_fb_t[m, b]
+                        if acc > 0.0 and acc > energy_floor:
+                            fb_val = f32(log(acc))
+                        if m < h:
+                            work_im[i, m] = f64(fb_val)
                     col: i64 = col_base + m
                     if col >= 0 and col < out_dim:
                         if cmvn_mode == 0:
