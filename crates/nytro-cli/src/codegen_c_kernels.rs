@@ -342,10 +342,8 @@ pub fn emit_c_kernels_module_with_prefix(
              const __m512 _ln2_hi = _mm512_set1_ps(0.693359375f);\n\
              const __m512 _ln2_lo = _mm512_set1_ps(-2.12194440e-4f);\n\
              const __mmask16 _is_pinf = _mm512_cmp_ps_mask(x, _pos_inf, _CMP_EQ_OQ);\n\
-             const __m512i _xi = _mm512_castps_si512(x);\n\
-             const __m512i _ei = _mm512_sub_epi32(_mm512_srli_epi32(_xi, 23), _mm512_set1_epi32(127));\n\
-             __m512 _e = _mm512_cvtepi32_ps(_ei);\n\
-             __m512 _m = _mm512_castsi512_ps(_mm512_or_si512(_mm512_and_si512(_xi, _mm512_set1_epi32(0x007FFFFF)), _mm512_set1_epi32(0x3F800000)));\n\
+             __m512 _e = _mm512_getexp_ps(x);\n\
+             __m512 _m = _mm512_getmant_ps(x, _MM_MANT_NORM_1_2, _MM_MANT_SIGN_zero);\n\
              const __mmask16 _gt = _mm512_cmp_ps_mask(_m, _sqrt2, _CMP_GT_OQ);\n\
              _m = _mm512_mask_mul_ps(_m, _gt, _m, _half);\n\
              _e = _mm512_mask_add_ps(_e, _gt, _e, _one);\n\
@@ -4205,11 +4203,17 @@ fn try_emit_avx2_row_softmax_2d_f32(
     let _ = writeln!(out, "{pad}            int64_t _ci = 0;");
     let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
     let _ = writeln!(out, "{pad}            if (_ci + 16 <= _nc) {{");
-    let _ = writeln!(out, "{pad}                __m512 _vmx512 = _mm512_set1_ps(_mx);");
-    let _ = writeln!(out, "{pad}                for (; _ci + 16 <= _nc; _ci += 16) {{");
-    let _ = writeln!(out, "{pad}                    _vmx512 = _mm512_max_ps(_vmx512, _mm512_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                __m512 _vmx512_0 = _mm512_set1_ps(_mx);");
+    let _ = writeln!(out, "{pad}                __m512 _vmx512_1 = _vmx512_0;");
+    let _ = writeln!(out, "{pad}                for (; _ci + 32 <= _nc; _ci += 32) {{");
+    let _ = writeln!(out, "{pad}                    _vmx512_0 = _mm512_max_ps(_vmx512_0, _mm512_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                    _vmx512_1 = _mm512_max_ps(_vmx512_1, _mm512_loadu_ps(_xr + (size_t)(_ci + 16)));");
     let _ = writeln!(out, "{pad}                }}");
-    let _ = writeln!(out, "{pad}                _mx = _mm512_reduce_max_ps(_vmx512);");
+    let _ = writeln!(out, "{pad}                _vmx512_0 = _mm512_max_ps(_vmx512_0, _vmx512_1);");
+    let _ = writeln!(out, "{pad}                for (; _ci + 16 <= _nc; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                    _vmx512_0 = _mm512_max_ps(_vmx512_0, _mm512_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _mx = _mm512_reduce_max_ps(_vmx512_0);");
     let _ = writeln!(out, "{pad}            }}");
     let _ = writeln!(out, "#endif");
     let _ = writeln!(out, "{pad}            __m256 _vmx0 = _mm256_set1_ps(_mx);");
@@ -4241,13 +4245,23 @@ fn try_emit_avx2_row_softmax_2d_f32(
     let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
     let _ = writeln!(out, "{pad}            if (_ci + 16 <= _nc) {{");
     let _ = writeln!(out, "{pad}                const __m512 _vshift512 = _mm512_set1_ps(_mx);");
-    let _ = writeln!(out, "{pad}                __m512 _vsum512 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}                __m512 _vsum512_0 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}                __m512 _vsum512_1 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}                for (; _ci + 32 <= _nc; _ci += 32) {{");
+    let _ = writeln!(out, "{pad}                    __m512 _vy0 = pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr + (size_t)_ci), _vshift512));");
+    let _ = writeln!(out, "{pad}                    __m512 _vy1 = pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr + (size_t)(_ci + 16)), _vshift512));");
+    let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)_ci, _vy0);");
+    let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)(_ci + 16), _vy1);");
+    let _ = writeln!(out, "{pad}                    _vsum512_0 = _mm512_add_ps(_vsum512_0, _vy0);");
+    let _ = writeln!(out, "{pad}                    _vsum512_1 = _mm512_add_ps(_vsum512_1, _vy1);");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _vsum512_0 = _mm512_add_ps(_vsum512_0, _vsum512_1);");
     let _ = writeln!(out, "{pad}                for (; _ci + 16 <= _nc; _ci += 16) {{");
     let _ = writeln!(out, "{pad}                    __m512 _vy512 = pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr + (size_t)_ci), _vshift512));");
     let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)_ci, _vy512);");
-    let _ = writeln!(out, "{pad}                    _vsum512 = _mm512_add_ps(_vsum512, _vy512);");
+    let _ = writeln!(out, "{pad}                    _vsum512_0 = _mm512_add_ps(_vsum512_0, _vy512);");
     let _ = writeln!(out, "{pad}                }}");
-    let _ = writeln!(out, "{pad}                _se = _mm512_reduce_add_ps(_vsum512);");
+    let _ = writeln!(out, "{pad}                _se = _mm512_reduce_add_ps(_vsum512_0);");
     let _ = writeln!(out, "{pad}            }}");
     let _ = writeln!(out, "#endif");
     let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _nc; _ci += 16) {{");
@@ -4283,6 +4297,12 @@ fn try_emit_avx2_row_softmax_2d_f32(
     let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
     let _ = writeln!(out, "{pad}            if (_ci + 16 <= _nc) {{");
     let _ = writeln!(out, "{pad}                const __m512 _vinv512 = _mm512_set1_ps(_inv);");
+    let _ = writeln!(out, "{pad}                for (; _ci + 32 <= _nc; _ci += 32) {{");
+    let _ = writeln!(out, "{pad}                    __m512 _v0 = _mm512_loadu_ps(_or + (size_t)_ci);");
+    let _ = writeln!(out, "{pad}                    __m512 _v1 = _mm512_loadu_ps(_or + (size_t)(_ci + 16));");
+    let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)_ci, _mm512_mul_ps(_v0, _vinv512));");
+    let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)(_ci + 16), _mm512_mul_ps(_v1, _vinv512));");
+    let _ = writeln!(out, "{pad}                }}");
     let _ = writeln!(out, "{pad}                for (; _ci + 16 <= _nc; _ci += 16) {{");
     let _ = writeln!(out, "{pad}                    __m512 _v0 = _mm512_loadu_ps(_or + (size_t)_ci);");
     let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)_ci, _mm512_mul_ps(_v0, _vinv512));");
@@ -6586,10 +6606,10 @@ mod tests {
         assert!(c.contains("_mm256_max_ps(_vmx0, _mm256_loadu_ps(_xr"));
         assert!(c.contains("pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr"));
         assert!(c.contains("_mm256_mul_ps(_v0, _vinv)"));
-        assert!(c.contains("_mm512_max_ps(_vmx512, _mm512_loadu_ps(_xr"));
+        assert!(c.contains("_mm512_max_ps(_vmx512_0, _mm512_loadu_ps(_xr"));
         assert!(c.contains("pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr"));
-        assert!(c.contains("_mm512_reduce_max_ps(_vmx512)"));
-        assert!(c.contains("_mm512_reduce_add_ps(_vsum512)"));
+        assert!(c.contains("_mm512_reduce_max_ps(_vmx512_0)"));
+        assert!(c.contains("_mm512_reduce_add_ps(_vsum512_0)"));
         assert!(c.contains("_mm512_mul_ps(_v0, _vinv512)"));
         assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
         assert!(c.contains("nytro_parallel_for(_ps, _pe, 1, 1,"));
