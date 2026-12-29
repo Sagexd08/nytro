@@ -125,21 +125,28 @@ def get_silence_trim_bounds_f32() -> Any:
         ensures(result >= 0)
         n: i64 = len(x)
         first: i64 = n
-        last: i64 = 0
-        found: i64 = 0
         for i in range(0, n):
             v: f32 = x[i]
             if v < 0.0:
                 v = -v
             if v >= threshold:
-                if found == 0:
-                    first = i
-                    found = 1
-                last = i + 1
-        if found == 0:
+                first = i
+                break
+        if first == n:
             out_bounds[0] = 0
             out_bounds[1] = 0
             return 0
+        last: i64 = first + 1
+        for k in range(0, n):
+            j: i64 = n - 1 - k
+            if j < first:
+                break
+            vj: f32 = x[j]
+            if vj < 0.0:
+                vj = -vj
+            if vj >= threshold:
+                last = j + 1
+                break
         out_bounds[0] = first
         out_bounds[1] = last
         span: i64 = last - first
