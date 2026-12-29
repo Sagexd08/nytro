@@ -2274,178 +2274,328 @@ def get_exif_lanczos_multicrop_norm_f32() -> Any:
             support_y: f64 = 3.0 * fscale_y
             support_x: f64 = 3.0 * fscale_x
 
-            if exif_orientation <= 4:
-                # Orientations 1..4: oriented kx maps contiguously along raw columns.
-                # Pass 1 (horizontal): src[ry, rx, 0..2] -> tmp[t, ky - row_lo, tx*3 + 0..2]
-                cy0: f64 = f64(by0) + 0.5 * scale_y - 0.5
-                cy1: f64 = f64(by0) + (f64(tile_h) - 0.5) * scale_y - 0.5
-                row_lo: i64 = i64(cy0 - support_y - 1.0)
-                if row_lo < 0:
-                    row_lo = 0
-                if row_lo >= ori_h:
-                    row_lo = ori_h - 1
-                row_hi: i64 = i64(cy1 + support_y + 1.0)
-                if row_hi < row_lo:
-                    row_hi = row_lo
-                if row_hi >= ori_h:
-                    row_hi = ori_h - 1
+            # Thread-private 1D weight tables (zero per-row LUT interp, zero per-pixel div)
+            p1_start: LocalArray[i32, 4096] = local_array(i32, 4096)
+            p1_cnt: LocalArray[i32, 4096] = local_array(i32, 4096)
+            p1_w: LocalArray[f32, 65536] = local_array(f32, 65536)
+            p2_w_row: LocalArray[f32, 4096] = local_array(f32, 4096)
 
-                for ky in range(row_lo, row_hi + 1):
-                    row_idx: i64 = ky - row_lo
-                    if row_idx >= 0 and row_idx < tmp_h:
-                        ry: i64 = ky
-                        if flip_y == 1:
-                            ry = raw_h - 1 - ky
-                        if ry < 0:
-                            ry = 0
-                        if ry >= raw_h:
-                            ry = raw_h - 1
+            # Unify Pass 1 axis across all 8 EXIF orientations so raw src reads are contiguous
+            p1_out: i64 = tile_w
+            p1_in_len: i64 = raw_w
+            p1_box0: i64 = bx0
+            p1_scale: f64 = scale_x
+            p1_inv_fs: f32 = inv_fs_x
+            p1_support: f64 = support_x
+            flip_p1: i64 = flip_x
 
-                        for tx in range(0, tile_w):
-                            cx: f64 = f64(bx0) + (f64(tx) + 0.5) * scale_x - 0.5
-                            cx32: f32 = f32(cx)
-                            lx: i64 = i64(cx - support_x - 1.0)
-                            if lx < 0:
-                                lx = 0
-                            if lx >= ori_w:
-                                lx = ori_w - 1
-                            rx_hi: i64 = i64(cx + support_x + 1.0)
-                            if rx_hi < lx:
-                                rx_hi = lx
-                            if rx_hi >= ori_w:
-                                rx_hi = ori_w - 1
+            outer_len: i64 = raw_h
+            outer_box0: i64 = by0
+            outer_out: i64 = tile_h
+            outer_scale: f64 = scale_y
+            outer_support: f64 = support_y
+            flip_outer: i64 = flip_y
 
-                            w_sum: f32 = f32(0.0)
-                            r_acc: f32 = f32(0.0)
-                            g_acc: f32 = f32(0.0)
-                            b_acc: f32 = f32(0.0)
-                            if flip_x == 0:
-                                for kx in range(lx, rx_hi + 1):
-                                    dx: f32 = (f32(kx) - cx32) * inv_fs_x
-                                    if dx < f32(0.0):
-                                        dx = f32(0.0) - dx
-                                    if dx < f32(3.0):
-                                        lpos: f32 = dx * f32(1024.0)
-                                        li: i64 = i64(lpos)
-                                        if li < 0:
-                                            li = 0
-                                        if li > 3071:
-                                            li = 3071
-                                        lfrac: f32 = lpos - f32(li)
-                                        lv0: f32 = lut[li]
-                                        wx: f32 = lv0 + lfrac * (lut[li + 1] - lv0)
-                                        rx: i64 = kx
-                                        if rx < 0:
-                                            rx = 0
-                                        if rx >= raw_w:
-                                            rx = raw_w - 1
-                                        w_sum = w_sum + wx
-                                        r_acc = r_acc + wx * f32(src[ry, rx, 0])
-                                        g_acc = g_acc + wx * f32(src[ry, rx, 1])
-                                        b_acc = b_acc + wx * f32(src[ry, rx, 2])
+            if exif_orientation >= 5:
+                p1_out = tile_h
+                p1_box0 = by0
+                p1_scale = scale_y
+                p1_inv_fs = inv_fs_y
+                p1_support = support_y
+                flip_p1 = flip_y
+
+                outer_box0 = bx0
+                outer_out = tile_w
+                outer_scale = scale_x
+                outer_support = support_x
+                flip_outer = flip_x
+
+            oc0: f64 = f64(outer_box0) + 0.5 * outer_scale - 0.5
+            oc1: f64 = f64(outer_box0) + (f64(outer_out) - 0.5) * outer_scale - 0.5
+            outer_lo: i64 = i64(oc0 - outer_support - 1.0)
+            if outer_lo < 0:
+                outer_lo = 0
+            if outer_lo >= outer_len:
+                outer_lo = outer_len - 1
+            outer_hi: i64 = i64(oc1 + outer_support + 1.0)
+            if outer_hi < outer_lo:
+                outer_hi = outer_lo
+            if outer_hi >= outer_len:
+                outer_hi = outer_len - 1
+            outer_span: i64 = outer_hi - outer_lo + 1
+            if outer_span > tmp_h:
+                outer_span = tmp_h
+
+            p1_stride: i64 = i64(2.0 * p1_support + 4.0)
+            if p1_stride < 1:
+                p1_stride = 1
+            if p1_stride > p1_in_len:
+                p1_stride = p1_in_len
+
+            if p1_out * p1_stride <= 65536 and p1_out <= 4096:
+                # Precompute normalized 1D Pass-1 Lanczos-3 weights once per tile (flip baked in)
+                for out_i in range(0, p1_out):
+                    c1: f64 = f64(p1_box0) + (f64(out_i) + 0.5) * p1_scale - 0.5
+                    c1_32: f32 = f32(c1)
+                    l1: i64 = i64(c1 - p1_support - 1.0)
+                    if l1 < 0:
+                        l1 = 0
+                    if l1 >= p1_in_len:
+                        l1 = p1_in_len - 1
+                    r1: i64 = i64(c1 + p1_support + 1.0)
+                    if r1 < l1:
+                        r1 = l1
+                    if r1 >= p1_in_len:
+                        r1 = p1_in_len - 1
+                    cnt1: i64 = r1 - l1 + 1
+                    if cnt1 > p1_stride:
+                        cnt1 = p1_stride
+                        r1 = l1 + cnt1 - 1
+                    w_base: i64 = out_i * p1_stride
+                    w_sum1: f32 = f32(0.0)
+                    for k in range(0, cnt1):
+                        kk: i64 = l1 + k
+                        dx1: f32 = (f32(kk) - c1_32) * p1_inv_fs
+                        if dx1 < f32(0.0):
+                            dx1 = f32(0.0) - dx1
+                        wt1: f32 = f32(0.0)
+                        if dx1 < f32(3.0):
+                            lpos1: f32 = dx1 * f32(1024.0)
+                            li1: i64 = i64(lpos1)
+                            if li1 < 0:
+                                li1 = 0
+                            if li1 > 3071:
+                                li1 = 3071
+                            lfrac1: f32 = lpos1 - f32(li1)
+                            lv1: f32 = lut[li1]
+                            wt1 = lv1 + lfrac1 * (lut[li1 + 1] - lv1)
+                        w_sum1 = w_sum1 + wt1
+                        dst_k: i64 = k
+                        if flip_p1 == 1:
+                            dst_k = cnt1 - 1 - k
+                        w_idx: i64 = w_base + dst_k
+                        if w_idx < 0:
+                            w_idx = 0
+                        if w_idx >= 65536:
+                            w_idx = 65535
+                        p1_w[w_idx] = wt1
+                    if w_sum1 > f32(1e-12):
+                        inv_w1: f32 = f32(1.0) / w_sum1
+                        for k in range(0, cnt1):
+                            w_idx2: i64 = w_base + k
+                            if w_idx2 < 0:
+                                w_idx2 = 0
+                            if w_idx2 >= 65536:
+                                w_idx2 = 65535
+                            p1_w[w_idx2] = p1_w[w_idx2] * inv_w1
+                        rx0_val: i64 = l1
+                        if flip_p1 == 1:
+                            rx0_val = raw_w - 1 - r1
+                        p1_start[out_i] = i32(rx0_val)
+                        p1_cnt[out_i] = i32(cnt1)
+                    else:
+                        frx_val: i64 = l1
+                        if flip_p1 == 1:
+                            frx_val = raw_w - 1 - l1
+                        if frx_val < 0:
+                            frx_val = 0
+                        if frx_val >= raw_w:
+                            frx_val = raw_w - 1
+                        p1_start[out_i] = i32(frx_val)
+                        p1_cnt[out_i] = i32(1)
+                        if w_base >= 0 and w_base < 65536:
+                            p1_w[w_base] = f32(1.0)
+
+                # Pass 1: pure dot-product loop, strictly forward-contiguous reads & writes
+                for row_idx in range(0, outer_span):
+                    outer_k: i64 = outer_lo + row_idx
+                    ry: i64 = outer_k
+                    if flip_outer == 1:
+                        ry = raw_h - 1 - outer_k
+                    if ry < 0:
+                        ry = 0
+                    if ry >= raw_h:
+                        ry = raw_h - 1
+                    for out_i in range(0, p1_out):
+                        rx0: i64 = i64(p1_start[out_i])
+                        cnt: i64 = i64(p1_cnt[out_i])
+                        w_base: i64 = out_i * p1_stride
+                        r_acc: f32 = f32(0.0)
+                        g_acc: f32 = f32(0.0)
+                        b_acc: f32 = f32(0.0)
+                        if (
+                            rx0 >= 0
+                            and cnt >= 1
+                            and rx0 + cnt <= raw_w
+                            and w_base >= 0
+                            and w_base + cnt <= 65536
+                        ):
+                            for k in range(0, cnt):
+                                w_idx3: i64 = w_base + k
+                                if w_idx3 < 0:
+                                    w_idx3 = 0
+                                if w_idx3 >= 65536:
+                                    w_idx3 = 65535
+                                w1: f32 = p1_w[w_idx3]
+                                rx: i64 = rx0 + k
+                                if rx < 0:
+                                    rx = 0
+                                if rx >= raw_w:
+                                    rx = raw_w - 1
+                                r_acc = r_acc + w1 * f32(src[ry, rx, 0])
+                                g_acc = g_acc + w1 * f32(src[ry, rx, 1])
+                                b_acc = b_acc + w1 * f32(src[ry, rx, 2])
+                        out_base: i64 = out_i * 3
+                        if out_base >= 0 and out_base + 2 < tmp_w3:
+                            tmp[t, row_idx, out_base] = r_acc
+                            tmp[t, row_idx, out_base + 1] = g_acc
+                            tmp[t, row_idx, out_base + 2] = b_acc
+            else:
+                # Fallback for extreme downscale ratios where p1_out * p1_stride > 65536
+                for row_idx in range(0, outer_span):
+                    outer_k: i64 = outer_lo + row_idx
+                    ry: i64 = outer_k
+                    if flip_outer == 1:
+                        ry = raw_h - 1 - outer_k
+                    if ry < 0:
+                        ry = 0
+                    if ry >= raw_h:
+                        ry = raw_h - 1
+                    for out_i in range(0, p1_out):
+                        c1f: f64 = f64(p1_box0) + (f64(out_i) + 0.5) * p1_scale - 0.5
+                        c1f_32: f32 = f32(c1f)
+                        l1f: i64 = i64(c1f - p1_support - 1.0)
+                        if l1f < 0:
+                            l1f = 0
+                        if l1f >= p1_in_len:
+                            l1f = p1_in_len - 1
+                        r1f: i64 = i64(c1f + p1_support + 1.0)
+                        if r1f < l1f:
+                            r1f = l1f
+                        if r1f >= p1_in_len:
+                            r1f = p1_in_len - 1
+                        w_sumf: f32 = f32(0.0)
+                        r_accf: f32 = f32(0.0)
+                        g_accf: f32 = f32(0.0)
+                        b_accf: f32 = f32(0.0)
+                        for k1 in range(l1f, r1f + 1):
+                            dxf: f32 = (f32(k1) - c1f_32) * p1_inv_fs
+                            if dxf < f32(0.0):
+                                dxf = f32(0.0) - dxf
+                            if dxf < f32(3.0):
+                                lposf: f32 = dxf * f32(1024.0)
+                                lif: i64 = i64(lposf)
+                                if lif < 0:
+                                    lif = 0
+                                if lif > 3071:
+                                    lif = 3071
+                                lfracf: f32 = lposf - f32(lif)
+                                lvf: f32 = lut[lif]
+                                wtf: f32 = lvf + lfracf * (lut[lif + 1] - lvf)
+                                rxf: i64 = k1
+                                if flip_p1 == 1:
+                                    rxf = raw_w - 1 - k1
+                                if rxf < 0:
+                                    rxf = 0
+                                if rxf >= raw_w:
+                                    rxf = raw_w - 1
+                                w_sumf = w_sumf + wtf
+                                r_accf = r_accf + wtf * f32(src[ry, rxf, 0])
+                                g_accf = g_accf + wtf * f32(src[ry, rxf, 1])
+                                b_accf = b_accf + wtf * f32(src[ry, rxf, 2])
+                        out_basef: i64 = out_i * 3
+                        if out_basef >= 0 and out_basef + 2 < tmp_w3:
+                            if w_sumf > f32(1e-12):
+                                inv_wf: f32 = f32(1.0) / w_sumf
+                                tmp[t, row_idx, out_basef] = r_accf * inv_wf
+                                tmp[t, row_idx, out_basef + 1] = g_accf * inv_wf
+                                tmp[t, row_idx, out_basef + 2] = b_accf * inv_wf
                             else:
-                                for kx in range(lx, rx_hi + 1):
-                                    dx: f32 = (f32(kx) - cx32) * inv_fs_x
-                                    if dx < f32(0.0):
-                                        dx = f32(0.0) - dx
-                                    if dx < f32(3.0):
-                                        lpos: f32 = dx * f32(1024.0)
-                                        li: i64 = i64(lpos)
-                                        if li < 0:
-                                            li = 0
-                                        if li > 3071:
-                                            li = 3071
-                                        lfrac: f32 = lpos - f32(li)
-                                        lv0: f32 = lut[li]
-                                        wx: f32 = lv0 + lfrac * (lut[li + 1] - lv0)
-                                        rx: i64 = raw_w - 1 - kx
-                                        if rx < 0:
-                                            rx = 0
-                                        if rx >= raw_w:
-                                            rx = raw_w - 1
-                                        w_sum = w_sum + wx
-                                        r_acc = r_acc + wx * f32(src[ry, rx, 0])
-                                        g_acc = g_acc + wx * f32(src[ry, rx, 1])
-                                        b_acc = b_acc + wx * f32(src[ry, rx, 2])
+                                frxf: i64 = l1f
+                                if flip_p1 == 1:
+                                    frxf = raw_w - 1 - l1f
+                                if frxf < 0:
+                                    frxf = 0
+                                if frxf >= raw_w:
+                                    frxf = raw_w - 1
+                                tmp[t, row_idx, out_basef] = f32(src[ry, frxf, 0])
+                                tmp[t, row_idx, out_basef + 1] = f32(src[ry, frxf, 1])
+                                tmp[t, row_idx, out_basef + 2] = f32(src[ry, frxf, 2])
 
-                            tx_base: i64 = tx * 3
-                            if tx_base >= 0 and tx_base + 2 < tmp_w3:
-                                if w_sum > f32(1e-12):
-                                    inv_w: f32 = f32(1.0) / w_sum
-                                    tmp[t, row_idx, tx_base] = r_acc * inv_w
-                                    tmp[t, row_idx, tx_base + 1] = g_acc * inv_w
-                                    tmp[t, row_idx, tx_base + 2] = b_acc * inv_w
-                                else:
-                                    frx: i64 = lx
-                                    if flip_x == 1:
-                                        frx = raw_w - 1 - lx
-                                    if frx < 0:
-                                        frx = 0
-                                    if frx >= raw_w:
-                                        frx = raw_w - 1
-                                    tmp[t, row_idx, tx_base] = f32(src[ry, frx, 0])
-                                    tmp[t, row_idx, tx_base + 1] = f32(src[ry, frx, 1])
-                                    tmp[t, row_idx, tx_base + 2] = f32(src[ry, frx, 2])
-
-                # Pass 2 (vertical): tmp[t, ky - row_lo, tx*3 + 0..2] -> out[t, 0..2, ty*tile_w + tx]
+            if exif_orientation <= 4:
+                # Pass 2 (vertical): ty -> k -> tx, sequential row-by-row reads from tmp & writes to out
                 for ty in range(0, tile_h):
                     cy: f64 = f64(by0) + (f64(ty) + 0.5) * scale_y - 0.5
                     cy32: f32 = f32(cy)
                     ly: i64 = i64(cy - support_y - 1.0)
-                    if ly < row_lo:
-                        ly = row_lo
-                    if ly > row_hi:
-                        ly = row_hi
+                    if ly < outer_lo:
+                        ly = outer_lo
+                    if ly > outer_hi:
+                        ly = outer_hi
                     ry_hi: i64 = i64(cy + support_y + 1.0)
                     if ry_hi < ly:
                         ry_hi = ly
-                    if ry_hi > row_hi:
-                        ry_hi = row_hi
+                    if ry_hi > outer_hi:
+                        ry_hi = outer_hi
+                    ycnt: i64 = ry_hi - ly + 1
+                    if ycnt > 4096:
+                        ycnt = 4096
                     row_off: i64 = ty * tile_w
+
+                    w_sum2: f32 = f32(0.0)
+                    for k in range(0, ycnt):
+                        ky: i64 = ly + k
+                        dy: f32 = (f32(ky) - cy32) * inv_fs_y
+                        if dy < f32(0.0):
+                            dy = f32(0.0) - dy
+                        wy: f32 = f32(0.0)
+                        if dy < f32(3.0):
+                            lpos2: f32 = dy * f32(1024.0)
+                            li2: i64 = i64(lpos2)
+                            if li2 < 0:
+                                li2 = 0
+                            if li2 > 3071:
+                                li2 = 3071
+                            lfrac2: f32 = lpos2 - f32(li2)
+                            lv2: f32 = lut[li2]
+                            wy = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
+                        w_sum2 = w_sum2 + wy
+                        p2_w_row[k] = wy
+
+                    if w_sum2 > f32(1e-12):
+                        inv_w2: f32 = f32(1.0) / w_sum2
+                        for k in range(0, ycnt):
+                            p2_w_row[k] = p2_w_row[k] * inv_w2
+                    else:
+                        p2_w_row[0] = f32(1.0)
+                        ycnt = 1
 
                     for tx in range(0, tile_w):
-                        tx_base: i64 = tx * 3
-                        if tx_base >= 0 and tx_base + 2 < tmp_w3:
-                            w_sum2: f32 = f32(0.0)
-                            r_acc2: f32 = f32(0.0)
-                            g_acc2: f32 = f32(0.0)
-                            b_acc2: f32 = f32(0.0)
-                            for ky in range(ly, ry_hi + 1):
-                                dy: f32 = (f32(ky) - cy32) * inv_fs_y
-                                if dy < f32(0.0):
-                                    dy = f32(0.0) - dy
-                                if dy < f32(3.0):
-                                    lpos2: f32 = dy * f32(1024.0)
-                                    li2: i64 = i64(lpos2)
-                                    if li2 < 0:
-                                        li2 = 0
-                                    if li2 > 3071:
-                                        li2 = 3071
-                                    lfrac2: f32 = lpos2 - f32(li2)
-                                    lv2: f32 = lut[li2]
-                                    wy: f32 = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
-                                    r_idx: i64 = ky - row_lo
-                                    if r_idx >= 0 and r_idx < tmp_h:
-                                        w_sum2 = w_sum2 + wy
-                                        r_acc2 = r_acc2 + wy * tmp[t, r_idx, tx_base]
-                                        g_acc2 = g_acc2 + wy * tmp[t, r_idx, tx_base + 1]
-                                        b_acc2 = b_acc2 + wy * tmp[t, r_idx, tx_base + 2]
+                        pix_idx0: i64 = row_off + tx
+                        if pix_idx0 >= 0 and pix_idx0 < plane_sz:
+                            out[t, 0, pix_idx0] = f32(0.0)
+                            out[t, 1, pix_idx0] = f32(0.0)
+                            out[t, 2, pix_idx0] = f32(0.0)
 
-                            rf: f32 = f32(0.0)
-                            gf: f32 = f32(0.0)
-                            bf: f32 = f32(0.0)
-                            if w_sum2 > f32(1e-12):
-                                inv_w2: f32 = f32(1.0) / w_sum2
-                                rf = r_acc2 * inv_w2
-                                gf = g_acc2 * inv_w2
-                                bf = b_acc2 * inv_w2
-                            else:
-                                f_idx: i64 = ly - row_lo
-                                if f_idx >= 0 and f_idx < tmp_h:
-                                    rf = tmp[t, f_idx, tx_base]
-                                    gf = tmp[t, f_idx, tx_base + 1]
-                                    bf = tmp[t, f_idx, tx_base + 2]
+                    for k in range(0, ycnt):
+                        wy2: f32 = p2_w_row[k]
+                        if wy2 != f32(0.0):
+                            r_idx: i64 = (ly - outer_lo) + k
+                            if r_idx >= 0 and r_idx < tmp_h:
+                                for tx in range(0, tile_w):
+                                    tx_base: i64 = tx * 3
+                                    pix_idx: i64 = row_off + tx
+                                    if tx_base >= 0 and tx_base + 2 < tmp_w3 and pix_idx >= 0 and pix_idx < plane_sz:
+                                        out[t, 0, pix_idx] = out[t, 0, pix_idx] + wy2 * tmp[t, r_idx, tx_base]
+                                        out[t, 1, pix_idx] = out[t, 1, pix_idx] + wy2 * tmp[t, r_idx, tx_base + 1]
+                                        out[t, 2, pix_idx] = out[t, 2, pix_idx] + wy2 * tmp[t, r_idx, tx_base + 2]
 
+                    for tx in range(0, tile_w):
+                        pix_idx2: i64 = row_off + tx
+                        if pix_idx2 >= 0 and pix_idx2 < plane_sz:
+                            rf: f32 = out[t, 0, pix_idx2]
+                            gf: f32 = out[t, 1, pix_idx2]
+                            bf: f32 = out[t, 2, pix_idx2]
                             if rf < f32(0.0):
                                 rf = f32(0.0)
                             if rf > f32(255.0):
@@ -2458,184 +2608,82 @@ def get_exif_lanczos_multicrop_norm_f32() -> Any:
                                 bf = f32(0.0)
                             if bf > f32(255.0):
                                 bf = f32(255.0)
-
-                            pix_idx: i64 = row_off + tx
-                            if pix_idx >= 0 and pix_idx < plane_sz:
-                                out[t, 0, pix_idx] = rf * inv_s0 + b0
-                                out[t, 1, pix_idx] = gf * inv_s1 + b1
-                                out[t, 2, pix_idx] = bf * inv_s2 + b2
+                            out[t, 0, pix_idx2] = rf * inv_s0 + b0
+                            out[t, 1, pix_idx2] = gf * inv_s1 + b1
+                            out[t, 2, pix_idx2] = bf * inv_s2 + b2
             else:
-                # Orientations 5..8: oriented ky maps contiguously along raw columns.
-                # Pass 1 (oriented vertical): src[ry, rx, 0..2] -> tmp[t, kx - col_lo, ty*3 + 0..2]
-                cx0: f64 = f64(bx0) + 0.5 * scale_x - 0.5
-                cx1: f64 = f64(bx0) + (f64(tile_w) - 0.5) * scale_x - 0.5
-                col_lo: i64 = i64(cx0 - support_x - 1.0)
-                if col_lo < 0:
-                    col_lo = 0
-                if col_lo >= ori_w:
-                    col_lo = ori_w - 1
-                col_hi: i64 = i64(cx1 + support_x + 1.0)
-                if col_hi < col_lo:
-                    col_hi = col_lo
-                if col_hi >= ori_w:
-                    col_hi = ori_w - 1
+                # Pass 2 (oriented horizontal): tx -> k -> ty, sequential row-by-row reads from tmp
+                for tx in range(0, tile_w):
+                    cx: f64 = f64(bx0) + (f64(tx) + 0.5) * scale_x - 0.5
+                    cx32: f32 = f32(cx)
+                    lx: i64 = i64(cx - support_x - 1.0)
+                    if lx < outer_lo:
+                        lx = outer_lo
+                    if lx > outer_hi:
+                        lx = outer_hi
+                    rx_hi: i64 = i64(cx + support_x + 1.0)
+                    if rx_hi < lx:
+                        rx_hi = lx
+                    if rx_hi > outer_hi:
+                        rx_hi = outer_hi
+                    xcnt: i64 = rx_hi - lx + 1
+                    if xcnt > 4096:
+                        xcnt = 4096
 
-                for kx in range(col_lo, col_hi + 1):
-                    col_idx: i64 = kx - col_lo
-                    if col_idx >= 0 and col_idx < tmp_h:
-                        ry: i64 = kx
-                        if flip_x == 1:
-                            ry = raw_h - 1 - kx
-                        if ry < 0:
-                            ry = 0
-                        if ry >= raw_h:
-                            ry = raw_h - 1
+                    w_sum2: f32 = f32(0.0)
+                    for k in range(0, xcnt):
+                        kx: i64 = lx + k
+                        dx: f32 = (f32(kx) - cx32) * inv_fs_x
+                        if dx < f32(0.0):
+                            dx = f32(0.0) - dx
+                        wx: f32 = f32(0.0)
+                        if dx < f32(3.0):
+                            lpos2: f32 = dx * f32(1024.0)
+                            li2: i64 = i64(lpos2)
+                            if li2 < 0:
+                                li2 = 0
+                            if li2 > 3071:
+                                li2 = 3071
+                            lfrac2: f32 = lpos2 - f32(li2)
+                            lv2: f32 = lut[li2]
+                            wx = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
+                        w_sum2 = w_sum2 + wx
+                        p2_w_row[k] = wx
 
-                        for ty in range(0, tile_h):
-                            cy: f64 = f64(by0) + (f64(ty) + 0.5) * scale_y - 0.5
-                            cy32: f32 = f32(cy)
-                            ly: i64 = i64(cy - support_y - 1.0)
-                            if ly < 0:
-                                ly = 0
-                            if ly >= ori_h:
-                                ly = ori_h - 1
-                            ry_hi: i64 = i64(cy + support_y + 1.0)
-                            if ry_hi < ly:
-                                ry_hi = ly
-                            if ry_hi >= ori_h:
-                                ry_hi = ori_h - 1
+                    if w_sum2 > f32(1e-12):
+                        inv_w2: f32 = f32(1.0) / w_sum2
+                        for k in range(0, xcnt):
+                            p2_w_row[k] = p2_w_row[k] * inv_w2
+                    else:
+                        p2_w_row[0] = f32(1.0)
+                        xcnt = 1
 
-                            w_sum: f32 = f32(0.0)
-                            r_acc: f32 = f32(0.0)
-                            g_acc: f32 = f32(0.0)
-                            b_acc: f32 = f32(0.0)
-                            if flip_y == 0:
-                                for ky in range(ly, ry_hi + 1):
-                                    dy: f32 = (f32(ky) - cy32) * inv_fs_y
-                                    if dy < f32(0.0):
-                                        dy = f32(0.0) - dy
-                                    if dy < f32(3.0):
-                                        lpos: f32 = dy * f32(1024.0)
-                                        li: i64 = i64(lpos)
-                                        if li < 0:
-                                            li = 0
-                                        if li > 3071:
-                                            li = 3071
-                                        lfrac: f32 = lpos - f32(li)
-                                        lv0: f32 = lut[li]
-                                        wy: f32 = lv0 + lfrac * (lut[li + 1] - lv0)
-                                        rx: i64 = ky
-                                        if rx < 0:
-                                            rx = 0
-                                        if rx >= raw_w:
-                                            rx = raw_w - 1
-                                        w_sum = w_sum + wy
-                                        r_acc = r_acc + wy * f32(src[ry, rx, 0])
-                                        g_acc = g_acc + wy * f32(src[ry, rx, 1])
-                                        b_acc = b_acc + wy * f32(src[ry, rx, 2])
-                            else:
-                                for ky in range(ly, ry_hi + 1):
-                                    dy: f32 = (f32(ky) - cy32) * inv_fs_y
-                                    if dy < f32(0.0):
-                                        dy = f32(0.0) - dy
-                                    if dy < f32(3.0):
-                                        lpos: f32 = dy * f32(1024.0)
-                                        li: i64 = i64(lpos)
-                                        if li < 0:
-                                            li = 0
-                                        if li > 3071:
-                                            li = 3071
-                                        lfrac: f32 = lpos - f32(li)
-                                        lv0: f32 = lut[li]
-                                        wy: f32 = lv0 + lfrac * (lut[li + 1] - lv0)
-                                        rx: i64 = raw_w - 1 - ky
-                                        if rx < 0:
-                                            rx = 0
-                                        if rx >= raw_w:
-                                            rx = raw_w - 1
-                                        w_sum = w_sum + wy
-                                        r_acc = r_acc + wy * f32(src[ry, rx, 0])
-                                        g_acc = g_acc + wy * f32(src[ry, rx, 1])
-                                        b_acc = b_acc + wy * f32(src[ry, rx, 2])
+                    for ty in range(0, tile_h):
+                        pix_idx0: i64 = ty * tile_w + tx
+                        if pix_idx0 >= 0 and pix_idx0 < plane_sz:
+                            out[t, 0, pix_idx0] = f32(0.0)
+                            out[t, 1, pix_idx0] = f32(0.0)
+                            out[t, 2, pix_idx0] = f32(0.0)
 
-                            ty_base: i64 = ty * 3
-                            if ty_base >= 0 and ty_base + 2 < tmp_w3:
-                                if w_sum > f32(1e-12):
-                                    inv_w: f32 = f32(1.0) / w_sum
-                                    tmp[t, col_idx, ty_base] = r_acc * inv_w
-                                    tmp[t, col_idx, ty_base + 1] = g_acc * inv_w
-                                    tmp[t, col_idx, ty_base + 2] = b_acc * inv_w
-                                else:
-                                    frx: i64 = ly
-                                    if flip_y == 1:
-                                        frx = raw_w - 1 - ly
-                                    if frx < 0:
-                                        frx = 0
-                                    if frx >= raw_w:
-                                        frx = raw_w - 1
-                                    tmp[t, col_idx, ty_base] = f32(src[ry, frx, 0])
-                                    tmp[t, col_idx, ty_base + 1] = f32(src[ry, frx, 1])
-                                    tmp[t, col_idx, ty_base + 2] = f32(src[ry, frx, 2])
+                    for k in range(0, xcnt):
+                        wx2: f32 = p2_w_row[k]
+                        if wx2 != f32(0.0):
+                            c_idx: i64 = (lx - outer_lo) + k
+                            if c_idx >= 0 and c_idx < tmp_h:
+                                for ty in range(0, tile_h):
+                                    ty_base: i64 = ty * 3
+                                    pix_idx: i64 = ty * tile_w + tx
+                                    if ty_base >= 0 and ty_base + 2 < tmp_w3 and pix_idx >= 0 and pix_idx < plane_sz:
+                                        out[t, 0, pix_idx] = out[t, 0, pix_idx] + wx2 * tmp[t, c_idx, ty_base]
+                                        out[t, 1, pix_idx] = out[t, 1, pix_idx] + wx2 * tmp[t, c_idx, ty_base + 1]
+                                        out[t, 2, pix_idx] = out[t, 2, pix_idx] + wx2 * tmp[t, c_idx, ty_base + 2]
 
-                # Pass 2 (oriented horizontal): tmp[t, kx - col_lo, ty*3 + 0..2] -> out[t, 0..2, ty*tile_w + tx]
-                for ty in range(0, tile_h):
-                    ty_base: i64 = ty * 3
-                    row_off: i64 = ty * tile_w
-                    if ty_base >= 0 and ty_base + 2 < tmp_w3:
-                        for tx in range(0, tile_w):
-                            cx: f64 = f64(bx0) + (f64(tx) + 0.5) * scale_x - 0.5
-                            cx32: f32 = f32(cx)
-                            lx: i64 = i64(cx - support_x - 1.0)
-                            if lx < col_lo:
-                                lx = col_lo
-                            if lx > col_hi:
-                                lx = col_hi
-                            rx_hi: i64 = i64(cx + support_x + 1.0)
-                            if rx_hi < lx:
-                                rx_hi = lx
-                            if rx_hi > col_hi:
-                                rx_hi = col_hi
-
-                            w_sum2: f32 = f32(0.0)
-                            r_acc2: f32 = f32(0.0)
-                            g_acc2: f32 = f32(0.0)
-                            b_acc2: f32 = f32(0.0)
-                            for kx in range(lx, rx_hi + 1):
-                                dx: f32 = (f32(kx) - cx32) * inv_fs_x
-                                if dx < f32(0.0):
-                                    dx = f32(0.0) - dx
-                                if dx < f32(3.0):
-                                    lpos2: f32 = dx * f32(1024.0)
-                                    li2: i64 = i64(lpos2)
-                                    if li2 < 0:
-                                        li2 = 0
-                                    if li2 > 3071:
-                                        li2 = 3071
-                                    lfrac2: f32 = lpos2 - f32(li2)
-                                    lv2: f32 = lut[li2]
-                                    wx: f32 = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
-                                    c_idx: i64 = kx - col_lo
-                                    if c_idx >= 0 and c_idx < tmp_h:
-                                        w_sum2 = w_sum2 + wx
-                                        r_acc2 = r_acc2 + wx * tmp[t, c_idx, ty_base]
-                                        g_acc2 = g_acc2 + wx * tmp[t, c_idx, ty_base + 1]
-                                        b_acc2 = b_acc2 + wx * tmp[t, c_idx, ty_base + 2]
-
-                            rf: f32 = f32(0.0)
-                            gf: f32 = f32(0.0)
-                            bf: f32 = f32(0.0)
-                            if w_sum2 > f32(1e-12):
-                                inv_w2: f32 = f32(1.0) / w_sum2
-                                rf = r_acc2 * inv_w2
-                                gf = g_acc2 * inv_w2
-                                bf = b_acc2 * inv_w2
-                            else:
-                                f_idx: i64 = lx - col_lo
-                                if f_idx >= 0 and f_idx < tmp_h:
-                                    rf = tmp[t, f_idx, ty_base]
-                                    gf = tmp[t, f_idx, ty_base + 1]
-                                    bf = tmp[t, f_idx, ty_base + 2]
-
+                    for ty in range(0, tile_h):
+                        pix_idx2: i64 = ty * tile_w + tx
+                        if pix_idx2 >= 0 and pix_idx2 < plane_sz:
+                            rf: f32 = out[t, 0, pix_idx2]
+                            gf: f32 = out[t, 1, pix_idx2]
+                            bf: f32 = out[t, 2, pix_idx2]
                             if rf < f32(0.0):
                                 rf = f32(0.0)
                             if rf > f32(255.0):
@@ -2648,12 +2696,9 @@ def get_exif_lanczos_multicrop_norm_f32() -> Any:
                                 bf = f32(0.0)
                             if bf > f32(255.0):
                                 bf = f32(255.0)
-
-                            pix_idx: i64 = row_off + tx
-                            if pix_idx >= 0 and pix_idx < plane_sz:
-                                out[t, 0, pix_idx] = rf * inv_s0 + b0
-                                out[t, 1, pix_idx] = gf * inv_s1 + b1
-                                out[t, 2, pix_idx] = bf * inv_s2 + b2
+                            out[t, 0, pix_idx2] = rf * inv_s0 + b0
+                            out[t, 1, pix_idx2] = gf * inv_s1 + b1
+                            out[t, 2, pix_idx2] = bf * inv_s2 + b2
         return n_tiles
 
     return stdlib_exif_lanczos_multicrop_norm_f32

@@ -4575,8 +4575,157 @@ def get_pcm16_trim_preemphasis_rms_clamp_f32() -> Any:
     return stdlib_pcm16_trim_preemphasis_rms_clamp_f32
 
 
+@lru_cache(maxsize=1)
+def get_pcm16_trim_preemphasis_f32() -> Any:
+    """Verified parallel helper: silence-trim LE PCM16 bytes + preemphasis into `out[0..span]`.
+
+    Performs front+back early-exit silence trimming directly on signed little-endian
+    PCM16 byte pairs (`i16 / 32768.0`, strict `abs(x) > threshold`), then runs a
+    race-free `prange(0, span)` loop writing only `out[k] = x[first + k] - coeff * x[first + k - 1]`
+    (`out[0] = x[first]`) with direct neighbor byte-pair decoding (no loop-carried dependency).
+
+    `out_bounds` (length >= 2) receives `[start, end]` with exclusive `end`.
+    """
+
+    @verified
+    def stdlib_pcm16_trim_preemphasis_f32(
+        pcm_bytes: Slice[u8],
+        threshold: f32,
+        coeff: f32,
+        out: MutSlice[f32],
+        out_bounds: MutSlice[i64],
+    ) -> i64:
+        requires(len(pcm_bytes) >= 2)
+        requires(len(pcm_bytes) <= 100000000)
+        requires(len(out) >= 1)
+        requires(len(out) <= 50000000)
+        requires(len(out_bounds) >= 2)
+        requires(finite(threshold))
+        requires(threshold >= 0.0)
+        requires(finite(coeff))
+        ensures(result >= 0)
+        ensures(result <= len(out))
+        n_bytes: i64 = len(pcm_bytes)
+        n_samples: i64 = n_bytes // 2
+        out_len: i64 = len(out)
+        scale: f32 = f32(1.0 / 32768.0)
+
+        # Front early-exit silence scan on decoded LE PCM16 byte pairs
+        first: i64 = n_samples
+        for i in range(0, n_samples):
+            j: i64 = i * 2
+            if j + 1 < n_bytes:
+                lo: i64 = i64(pcm_bytes[j])
+                hi: i64 = i64(pcm_bytes[j + 1])
+                s: i64 = lo | (hi << 8)
+                if s >= 32768:
+                    s = s - 65536
+                v: f32 = f32(s) * scale
+                if v < f32(0.0):
+                    v = f32(0.0) - v
+                if v > threshold:
+                    first = i
+                    break
+
+        if first >= n_samples:
+            out_bounds[0] = 0
+            out_bounds[1] = 0
+            return 0
+
+        # Back early-exit silence scan on decoded LE PCM16 byte pairs
+        last: i64 = first + 1
+        for k in range(0, n_samples):
+            idx: i64 = n_samples - 1 - k
+            if idx <= first:
+                break
+            j: i64 = idx * 2
+            if j >= 0 and j + 1 < n_bytes:
+                lo: i64 = i64(pcm_bytes[j])
+                hi: i64 = i64(pcm_bytes[j + 1])
+                s: i64 = lo | (hi << 8)
+                if s >= 32768:
+                    s = s - 65536
+                v: f32 = f32(s) * scale
+                if v < f32(0.0):
+                    v = f32(0.0) - v
+                if v > threshold:
+                    last = idx + 1
+                    break
+
+        span: i64 = last - first
+        if span <= 0:
+            out_bounds[0] = 0
+            out_bounds[1] = 0
+            return 0
+        if span > out_len:
+            span = out_len
+
+        # Parallel race-free decode + preemphasis (direct neighbor read, injective out[k])
+        for k in prange(0, span):
+            p_idx: i64 = first + k
+            p_j: i64 = p_idx * 2
+            if p_idx >= 0 and p_idx < n_samples and p_j >= 0 and p_j + 1 < n_bytes and k < out_len:
+                p_lo: i64 = i64(pcm_bytes[p_j])
+                p_hi: i64 = i64(pcm_bytes[p_j + 1])
+                p_s: i64 = p_lo | (p_hi << 8)
+                if p_s >= 32768:
+                    p_s = p_s - 65536
+                xk: f32 = f32(p_s) * scale
+                y: f32 = xk
+                if k > 0:
+                    jp: i64 = p_j - 2
+                    if jp >= 0 and jp + 1 < n_bytes:
+                        lop: i64 = i64(pcm_bytes[jp])
+                        hip: i64 = i64(pcm_bytes[jp + 1])
+                        sp: i64 = lop | (hip << 8)
+                        if sp >= 32768:
+                            sp = sp - 65536
+                        xp: f32 = f32(sp) * scale
+                        y = xk - coeff * xp
+                out[k] = y
+
+        out_bounds[0] = first
+        out_bounds[1] = first + span
+        return span
+
+    return stdlib_pcm16_trim_preemphasis_f32
+
+
+@lru_cache(maxsize=1)
+def get_pcm_clamp_inplace_f32() -> Any:
+    """Verified alias-free in-place `prange` gain scale + hard limiter into `[-limit, limit]`."""
+
+    @verified
+    def stdlib_pcm_clamp_inplace_f32(
+        buf: MutSlice[f32],
+        gain: f32,
+        limit: f32,
+    ) -> i64:
+        requires(len(buf) >= 1)
+        requires(len(buf) <= 50000000)
+        requires(finite(gain))
+        requires(finite(limit))
+        requires(limit >= 0.0)
+        ensures(result >= 0)
+        n: i64 = len(buf)
+        neg_limit: f32 = f32(0.0) - limit
+        for i in prange(0, n):
+            v: f32 = buf[i] * gain
+            if v < neg_limit:
+                v = neg_limit
+            if v > limit:
+                v = limit
+            buf[i] = v
+        return n
+
+    return stdlib_pcm_clamp_inplace_f32
+
+
 _PCM16_TO_F32_FN: Any = None
 _PCM16_TRIM_PREEMPH_RMS_CLAMP_FN: Any = None
+_PCM16_TRIM_PREEMPH_FN: Any = None
+_RMS_SUMSQ_FN: Any = None
+_PCM_CLAMP_INPLACE_FN: Any = None
 _KALDI_FBANK_FN: Any = None
 _LFR_CMVN_FN: Any = None
 
@@ -5200,7 +5349,7 @@ def pcm16_trim_preemphasis_rms_clamp_f32(
       - `(start, end)` are sample indices with exclusive `end` (`span = end - start`),
         matching `silence_trim_bounds_f32` (`(0, 0)` if empty or all silent).
     """
-    global _PCM16_TRIM_PREEMPH_RMS_CLAMP_FN
+    global _PCM16_TRIM_PREEMPH_FN, _RMS_SUMSQ_FN, _PCM_CLAMP_INPLACE_FN
     thr = _check_finite_f32(threshold, "threshold", nonneg=True)
     c = _check_finite_f32(coeff, "coeff")
     g = _check_finite_f32(gain, "gain")
@@ -5243,19 +5392,32 @@ def pcm16_trim_preemphasis_rms_clamp_f32(
                 raise ValueError(f"out length must be >= {n_samples}, got {out.size}")
             out_arr = out
 
-        out_stats = np.empty(3, dtype=np.float64)
-        kfn = _PCM16_TRIM_PREEMPH_RMS_CLAMP_FN
-        if kfn is None:
-            kfn = get_pcm16_trim_preemphasis_rms_clamp_f32()
-            _PCM16_TRIM_PREEMPH_RMS_CLAMP_FN = kfn
-        span = int(kfn(buf, thr, c, g, lim, out_arr, out_stats))
+        out_bounds = np.empty(2, dtype=np.int64)
+        tp_fn = _PCM16_TRIM_PREEMPH_FN
+        if tp_fn is None:
+            tp_fn = get_pcm16_trim_preemphasis_f32()
+            _PCM16_TRIM_PREEMPH_FN = tp_fn
+        span = int(tp_fn(buf, thr, c, out_arr, out_bounds))
         if span <= 0:
             return out_arr[:0], 0.0, 0, 0
-        sumsq = float(out_stats[0])
-        start = int(out_stats[1])
-        end = int(out_stats[2])
+        start = int(out_bounds[0])
+        end = int(out_bounds[1])
+        trimmed = out_arr[:span]
+
+        rms_fn = _RMS_SUMSQ_FN
+        if rms_fn is None:
+            rms_fn = get_rms_sumsq_f32()
+            _RMS_SUMSQ_FN = rms_fn
+        sumsq = float(rms_fn(trimmed))
         rms = math.sqrt(sumsq / float(span))
-        return out_arr[:span], rms, start, end
+
+        if g != 1.0 or lim < (1.0 + abs(c)):
+            clamp_fn = _PCM_CLAMP_INPLACE_FN
+            if clamp_fn is None:
+                clamp_fn = get_pcm_clamp_inplace_f32()
+                _PCM_CLAMP_INPLACE_FN = clamp_fn
+            clamp_fn(trimmed, g, lim)
+        return trimmed, rms, start, end
 
     if isinstance(pcm_bytes, (bytes, bytearray)):
         raw_u8: Any = pcm_bytes
@@ -5274,19 +5436,34 @@ def pcm16_trim_preemphasis_rms_clamp_f32(
     out_py = array("f", [0.0]) * n_samples if out is None else out
     if len(out_py) < n_samples:
         raise ValueError(f"out length must be >= {n_samples}, got {len(out_py)}")
-    out_stats_py = array("d", [0.0, 0.0, 0.0])
-    kfn = _PCM16_TRIM_PREEMPH_RMS_CLAMP_FN
-    if kfn is None:
-        kfn = get_pcm16_trim_preemphasis_rms_clamp_f32()
-        _PCM16_TRIM_PREEMPH_RMS_CLAMP_FN = kfn
-    span = int(kfn(raw_u8, thr, c, g, lim, out_py, out_stats_py))
+    out_bounds_py = array("q", [0, 0])
+    tp_fn = _PCM16_TRIM_PREEMPH_FN
+    if tp_fn is None:
+        tp_fn = get_pcm16_trim_preemphasis_f32()
+        _PCM16_TRIM_PREEMPH_FN = tp_fn
+    span = int(tp_fn(raw_u8, thr, c, out_py, out_bounds_py))
     if span <= 0:
         return out_py[:0] if out is not None else [], 0.0, 0, 0
-    sumsq = float(out_stats_py[0])
-    start = int(out_stats_py[1])
-    end = int(out_stats_py[2])
+    start = int(out_bounds_py[0])
+    end = int(out_bounds_py[1])
+    trimmed_py = out_py[:span]
+
+    rms_fn = _RMS_SUMSQ_FN
+    if rms_fn is None:
+        rms_fn = get_rms_sumsq_f32()
+        _RMS_SUMSQ_FN = rms_fn
+    sumsq = float(rms_fn(trimmed_py))
     rms = math.sqrt(sumsq / float(span))
-    return (out_py[:span] if out is not None else list(out_py[:span])), rms, start, end
+
+    if g != 1.0 or lim < (1.0 + abs(c)):
+        clamp_fn = _PCM_CLAMP_INPLACE_FN
+        if clamp_fn is None:
+            clamp_fn = get_pcm_clamp_inplace_f32()
+            _PCM_CLAMP_INPLACE_FN = clamp_fn
+        clamp_fn(trimmed_py, g, lim)
+        if out is not None:
+            out_py[:span] = trimmed_py
+    return (out_py[:span] if out is not None else list(trimmed_py)), rms, start, end
 
 
 def kaldi_fbank_f32(
@@ -5678,9 +5855,9 @@ def get_pcm16_resample_whisper_mel_pad_f32() -> Any:
                 if v > max_x:
                     max_x = v
 
-        # Pass 3: Whisper dynamic-range clamp + (x + 4.0) / 4.0 norm + trailing zero pad
+        # Pass 3: inline Whisper dynamic-range clamp + norm + trailing zero pad (avoids 2nd prange wakeup)
         min_x: f32 = max_x - clamp_span
-        for m in prange(0, n_mels):
+        for m in range(0, n_mels):
             for f in range(0, valid_frames):
                 vx: f32 = out_mel[m, f]
                 if vx < min_x:
@@ -6409,6 +6586,8 @@ __all__ = [
     "get_f32_to_pcm16_le_u8",
     "get_pcm16_le_u8_to_f32",
     "get_pcm16_trim_preemphasis_rms_clamp_f32",
+    "get_pcm16_trim_preemphasis_f32",
+    "get_pcm_clamp_inplace_f32",
     "get_pcm16_decode_resample_f32",
     "get_pcm16_resample_whisper_mel_pad_f32",
     "get_g711_ulaw_encode",
