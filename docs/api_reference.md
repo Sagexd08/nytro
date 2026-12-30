@@ -59,6 +59,54 @@ raise `nytro.VerificationError`.
 - `nytro.stdlib.ml`: `rmsnorm`, `softmax`, `gelu`.
 - `nytro.stdlib.codecs`: `crc32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`.
 - `nytro.stdlib.data`: `nullable_sum_count`, `nullable_zscore`, `string_ascii_upper`.
+- `nytro.stdlib.text`: `has_supplementary`, `has_supplementary_or`, `stem_english`, `stem_english_batch`, `get_porter2_batch_u8`.
+
+### `nytro.stdlib.text.has_supplementary`
+
+`has_supplementary(text: str) -> bool` is a host-Python predicate equivalent to
+`any(ord(char) > 0xFFFF for char in text)`. It returns `True` when the string
+contains a supplementary-plane code point. It does not classify emoji:
+
+```python
+from nytro.stdlib.text import has_supplementary
+
+has_supplementary("𝄞")             # True: U+1D11E
+has_supplementary("e\u0301")       # False: both code points are in the BMP
+has_supplementary("\u2764")        # False: BMP heart symbol, despite emoji use
+has_supplementary("\ud83d\ude00") # False: two surrogate code points
+```
+
+Exact `str` values get an ASCII check first. Strings through 1,024 code points
+use regex directly. Longer strings regex-check the first 256 code points, then
+probe progressive blocks beginning at 1,024 code points and growing by four up
+to 65,536. ASCII blocks skip encoding; other blocks use strict UTF-16-LE length
+checks. A surrogate encoding error resumes regex search from that block. The
+long path uses one temporary substring and encoded byte string at a time.
+`str` subclasses retain Python iteration behavior; non-strings raise `TypeError`.
+This is host Python, not a verified kernel, and does not replace existing code
+unless a caller opts in. Long no-match and late-match strings still require a
+long scan.
+
+### `nytro.stdlib.text.has_supplementary_or`
+
+`has_supplementary_or(text: str, forbidden: str) -> bool` combines the
+supplementary-code-point check with a search for one exact `str` character:
+
+```python
+from nytro.stdlib.text import has_supplementary_or
+
+has_supplementary_or("hello\nworld", "\n")  # True
+has_supplementary_or("hello", "\n")         # False
+has_supplementary_or("hello𝄞", "\n")       # True
+```
+
+Use it only when both checks are independently required. Do not use it for
+document-aware selection or a collapsed caret when a supplementary character
+alone is acceptable. `forbidden` must be an exact `str` of length one;
+non-strings raise `TypeError` and other lengths raise `ValueError`. String
+subclasses preserve containment-before-iteration behavior. Exact strings check
+the first code point and a 256-code-point supplementary prefix before searching
+the remainder for `forbidden`, then use bounded tail checks.
 
 ## Console Commands
 - `nytro verify <file.py> [--out-dir DIR] [--strict-fp]` — Verify + self-check with `nytro-check` + emit `.pyvir`/`.pyrcert`/`.smt2`

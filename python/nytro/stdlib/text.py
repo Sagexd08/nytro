@@ -12,10 +12,13 @@ the C11 kernel:
 Matches `snowballstemmer==3.2.1` (`english` / Porter2) for lowercase ASCII
 `[a-z0-9]+` tokens (including `exception1` / `exception2`, `li`-endings,
 `ogi` after `l`, `ative` in `R2`, and `ion` after `s`/`t`).
+
+`has_supplementary()` is a host-Python Unicode predicate, not a verified kernel.
 """
 
 from __future__ import annotations
 
+import re
 from array import array
 from functools import lru_cache
 from typing import Any, Sequence
@@ -170,6 +173,89 @@ def _pack_all_rules():
 
 
 _PACKED_RULES = _pack_all_rules()
+
+# Search the original PEP 393 string directly; the regex engine handles its
+# internal representation without an intermediate UTF-8 encoding or copy.
+_SUPPLEMENTARY_RE = re.compile(r"[\U00010000-\U0010FFFF]")
+_SUPPLEMENTARY_PREFIX = 256
+_SUPPLEMENTARY_SHORT = 1024
+_SUPPLEMENTARY_CHUNK = 65536
+
+
+def has_supplementary(text: str) -> bool:
+    """Return whether iteration over ``text`` yields a code point above U+FFFF.
+
+    Exact strings use regex for short inputs and bounded strict UTF-16 checks
+    for longer ones. String subclasses retain their Python ``__iter__``
+    behavior. Lone or adjacent surrogate code points do not count as
+    supplementary characters.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be a str")
+    if type(text) is not str:
+        return any(ord(char) > 0xFFFF for char in text)
+    if text.isascii():
+        return False
+    if text and ord(text[0]) > 0xFFFF:
+        return True
+    text_len = len(text)
+    if text_len <= _SUPPLEMENTARY_SHORT:
+        return _SUPPLEMENTARY_RE.search(text) is not None
+    if _SUPPLEMENTARY_RE.search(text, 0, _SUPPLEMENTARY_PREFIX) is not None:
+        return True
+
+    return _has_supplementary_tail(text, _SUPPLEMENTARY_PREFIX)
+
+
+def _has_supplementary_tail(text: str, start: int) -> bool:
+    """Check an exact string tail with bounded strict UTF-16 conversions."""
+    text_len = len(text)
+    # UTF-16 uses two bytes per BMP code point and four per supplementary one.
+    # Strict encoding rejects explicit surrogates; regex then checks the tail.
+    block = 1024
+    while start < text_len:
+        end = min(start + block, text_len)
+        chunk = text[start:end]
+        try:
+            if not chunk.isascii() and len(chunk.encode("utf-16-le")) > 2 * len(chunk):
+                return True
+        except UnicodeEncodeError:
+            return _SUPPLEMENTARY_RE.search(text, start) is not None
+        start = end
+        block = min(block * 4, _SUPPLEMENTARY_CHUNK)
+    return False
+
+
+def has_supplementary_or(text: str, forbidden: str) -> bool:
+    """Return whether ``text`` contains ``forbidden`` or a supplementary code point.
+
+    ``forbidden`` must be exactly one character (an exact ``str``). String
+    subclasses retain the ordinary containment-then-iteration behavior. Exact
+    strings check a short supplementary prefix before searching for the
+    forbidden character, then use bounded checks for the remaining tail.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be a str")
+    if type(forbidden) is not str:
+        raise TypeError("forbidden must be an exact str")
+    if len(forbidden) != 1:
+        raise ValueError("forbidden must contain exactly one character")
+    if type(text) is not str:
+        return forbidden in text or any(ord(char) > 0xFFFF for char in text)
+
+    if text.isascii():
+        return forbidden in text
+    if text and ord(text[0]) > 0xFFFF:
+        return True
+    if text and text[0] == forbidden:
+        return True
+    text_len = len(text)
+    prefix_end = min(text_len, _SUPPLEMENTARY_PREFIX)
+    if _SUPPLEMENTARY_RE.search(text, 0, prefix_end) is not None:
+        return True
+    if text.find(forbidden, 1) >= 0:
+        return True
+    return _has_supplementary_tail(text, prefix_end)
 
 
 @lru_cache(maxsize=1)
@@ -763,6 +849,8 @@ def stem_english(word: str) -> str:
 
 __all__ = [
     "get_porter2_batch_u8",
+    "has_supplementary",
+    "has_supplementary_or",
     "stem_english",
     "stem_english_batch",
 ]
