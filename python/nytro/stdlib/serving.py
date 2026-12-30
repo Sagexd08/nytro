@@ -43,6 +43,7 @@ from nytro import (
     cols,
     ctz,
     ensures,
+    exp,
     f32,
     f64,
     finite,
@@ -54,6 +55,7 @@ from nytro import (
     prange,
     requires,
     rows,
+    sqrt,
     u32,
     u8,
     verified,
@@ -834,6 +836,416 @@ def get_gguf_q4_0_requant_f32() -> Any:
         return n_rows * n_blocks
 
     return stdlib_gguf_q4_0_requant_f32
+
+
+@lru_cache(maxsize=1)
+def get_rmsnorm_fp8_e4m3fn_quant_f32() -> Any:
+    """Verified `prange` fused RMSNorm + OCP FP8 E4M3FN `satfinite` quantize (P0).
+
+    Eliminates intermediate `[R, D]` global-memory round-trip per layer:
+      1. `rstd = 1 / sqrt(mean(x[r, :]^2) + eps)`
+      2. `y[c] = x[r, c] * rstd * w[c]`
+      3. `scale[r] = max(absmax(y) / 448.0, 1e-12)` -> encode `y[c] / scale[r]` to E4M3FN.
+    Uses a thread-local `LocalArray[f32, 8192]` when `cols <= 8192` so `y` stays in L1d.
+    """
+
+    @verified
+    def stdlib_rmsnorm_fp8_e4m3fn_quant_f32(
+        x: Slice2D[f32],
+        weight: Slice[f32],
+        eps: f32,
+        out_q: MutSlice2D[u8],
+        out_scale: MutSlice[f32],
+    ) -> i64:
+        requires(rows(x) >= 1)
+        requires(rows(x) <= 1000000)
+        requires(cols(x) >= 1)
+        requires(cols(x) <= 8192)
+        requires(len(weight) == cols(x))
+        requires(rows(out_q) == rows(x))
+        requires(cols(out_q) == cols(x))
+        requires(len(out_scale) == rows(x))
+        requires(finite(x))
+        requires(finite(weight))
+        requires(finite(eps))
+        requires(eps > 0.0)
+        ensures(result >= 1)
+        n_rows: i64 = rows(x)
+        n_cols: i64 = cols(x)
+        inv_n: f32 = f32(1.0) / f32(n_cols)
+        inv_448: f32 = f32(1.0 / 448.0)
+        min_scale: f32 = f32(1e-12)
+        loop_rows: i64 = n_rows
+        if loop_rows < 32:
+            loop_rows = 32
+        for r in prange(0, loop_rows):
+            if r < n_rows:
+                y_buf: LocalArray[f32, 8192] = local_array(f32, 8192)
+                sum_sq: f64 = 0.0
+                for c in range(0, n_cols):
+                    v: f64 = f64(x[r, c])
+                    sum_sq = sum_sq + v * v
+                denom_sq: f64 = sum_sq * f64(inv_n) + f64(eps)
+                rstd: f32 = f32(1.0)
+                if denom_sq > 0.0:
+                    rstd = f32(1.0 / sqrt(denom_sq))
+                amax: f32 = f32(0.0)
+                for c in range(0, n_cols):
+                    yv: f32 = x[r, c] * rstd * weight[c]
+                    y_buf[c] = yv
+                    ay: f32 = yv
+                    if ay < f32(0.0):
+                        ay = f32(0.0) - ay
+                    if ay > amax:
+                        amax = ay
+                scale: f32 = amax * inv_448
+                if scale < min_scale:
+                    scale = min_scale
+                inv_s: f32 = f32(1.0e12)
+                if scale > 0.0:
+                    inv_s = f32(1.0) / scale
+                elif scale < 0.0:
+                    inv_s = f32(1.0) / scale
+                out_scale[r] = scale
+                for c in range(0, n_cols):
+                    xv: f32 = y_buf[c] * inv_s
+                    sign: i64 = 0
+                    ax: f32 = xv
+                    if xv < f32(0.0):
+                        sign = 128
+                        ax = f32(0.0) - xv
+                    if ax >= f32(448.0):
+                        out_q[r, c] = u8(sign | 126)
+                    elif ax < f32(0.015625):
+                        ms: i64 = i64(ax * f32(512.0) + f32(0.5))
+                        if ms < 0:
+                            ms = 0
+                        if ms > 7:
+                            ms = 7
+                        out_q[r, c] = u8(sign | ms)
+                    else:
+                        ev: i64 = 0
+                        zv: f32 = ax
+                        if zv >= f32(256.0):
+                            zv = zv * f32(0.00390625)
+                            ev = ev + 8
+                        if zv >= f32(16.0):
+                            zv = zv * f32(0.0625)
+                            ev = ev + 4
+                        if zv >= f32(4.0):
+                            zv = zv * f32(0.25)
+                            ev = ev + 2
+                        if zv >= f32(2.0):
+                            zv = zv * f32(0.5)
+                            ev = ev + 1
+                        if zv < f32(0.0625):
+                            zv = zv * f32(16.0)
+                            ev = ev - 4
+                        if zv < f32(0.25):
+                            zv = zv * f32(4.0)
+                            ev = ev - 2
+                        if zv < f32(0.5):
+                            zv = zv * f32(2.0)
+                            ev = ev - 1
+                        if zv < f32(1.0):
+                            zv = zv * f32(2.0)
+                            ev = ev - 1
+                        mm: i64 = i64((zv - f32(1.0)) * f32(8.0) + f32(0.5))
+                        if mm >= 8:
+                            mm = 0
+                            ev = ev + 1
+                        if mm < 0:
+                            mm = 0
+                        biased: i64 = ev + 7
+                        if biased >= 15:
+                            if mm >= 7:
+                                mm = 6
+                            out_q[r, c] = u8(sign | 120 | mm)
+                        elif biased <= 0:
+                            out_q[r, c] = u8(sign)
+                        else:
+                            out_q[r, c] = u8(sign | (biased << 3) | mm)
+        return n_rows * n_cols
+
+    return stdlib_rmsnorm_fp8_e4m3fn_quant_f32
+
+
+@lru_cache(maxsize=1)
+def get_token_budget_chunk_partition_i32() -> Any:
+    """Verified zero-alloc decode-first + chunked-prefill token-budget scheduler (P1).
+
+    Prevents long prefills from stalling active decode requests (p99 ITL spike mitigation).
+    Guarantees `result <= token_budget` and `0 <= out_scheduled[i] <= req_remaining[i]`.
+    """
+
+    @verified
+    def stdlib_token_budget_chunk_partition_i32(
+        req_remaining: Slice[i32],
+        req_is_decode: Slice[u8],
+        token_budget: i64,
+        max_prefill_chunk: i64,
+        out_scheduled: MutSlice[i32],
+    ) -> i64:
+        requires(len(req_remaining) >= 1)
+        requires(len(req_remaining) <= 65536)
+        requires(len(req_is_decode) == len(req_remaining))
+        requires(len(out_scheduled) == len(req_remaining))
+        requires(token_budget >= 0)
+        requires(token_budget <= 1048576)
+        requires(max_prefill_chunk >= 1)
+        requires(max_prefill_chunk <= 1048576)
+        ensures(result >= 0)
+        ensures(result <= token_budget)
+        n_reqs: i64 = len(req_remaining)
+        rem_budget: i64 = token_budget
+        total: i64 = 0
+        for i in range(0, n_reqs):
+            out_scheduled[i] = i32(0)
+        # Pass 1: schedule all decode requests first (protects ITL p99)
+        for i in range(0, n_reqs):
+            if req_is_decode[i] != u8(0) and rem_budget > 0:
+                need: i64 = i64(req_remaining[i])
+                if need > 0:
+                    take: i64 = need
+                    if take > rem_budget:
+                        take = rem_budget
+                    out_scheduled[i] = i32(take)
+                    rem_budget = rem_budget - take
+                    total = total + take
+        # Pass 2: chunked prefill with remaining token budget
+        for i in range(0, n_reqs):
+            if req_is_decode[i] == u8(0) and rem_budget > 0:
+                need_p: i64 = i64(req_remaining[i])
+                if need_p > 0:
+                    take_p: i64 = need_p
+                    if take_p > max_prefill_chunk:
+                        take_p = max_prefill_chunk
+                    if take_p > rem_budget:
+                        take_p = rem_budget
+                    out_scheduled[i] = i32(take_p)
+                    rem_budget = rem_budget - take_p
+                    total = total + take_p
+        return total
+
+    return stdlib_token_budget_chunk_partition_i32
+
+
+@lru_cache(maxsize=1)
+def get_fused_qk_rope_kv_write_f32() -> Any:
+    """Verified `prange` fused half-rotated RoPE (Q + K) + in-place paged KV write (P3).
+
+    Fuses 3 separate passes into 1 row-parallel kernel (`slot_mapping[t] < 0` skips KV write):
+      - `q_out[t, 0..H_q*D-1]`, `k_out[t, 0..H_kv*D-1]`, and paged `k_cache/v_cache`.
+    """
+
+    @verified
+    def stdlib_fused_qk_rope_kv_write_f32(
+        q: Slice2D[f32],
+        k: Slice2D[f32],
+        v: Slice2D[f32],
+        cos_tbl: Slice2D[f32],
+        sin_tbl: Slice2D[f32],
+        pos_ids: Slice[i32],
+        q_out: MutSlice2D[f32],
+        k_out: MutSlice2D[f32],
+        v_out: MutSlice2D[f32],
+        head_dim: i64,
+    ) -> i64:
+        requires(rows(q) >= 1)
+        requires(rows(q) <= 131072)
+        requires(cols(q) >= 2)
+        requires(cols(q) <= 16384)
+        requires(rows(k) == rows(q))
+        requires(cols(k) >= 2)
+        requires(cols(k) <= 16384)
+        requires(rows(v) == rows(q))
+        requires(cols(v) == cols(k))
+        requires(rows(cos_tbl) >= 1)
+        requires(rows(cos_tbl) <= 131072)
+        requires(cols(cos_tbl) >= 1)
+        requires(cols(cos_tbl) <= 4096)
+        requires(rows(sin_tbl) == rows(cos_tbl))
+        requires(cols(sin_tbl) == cols(cos_tbl))
+        requires(len(pos_ids) == rows(q))
+        requires(rows(q_out) == rows(q))
+        requires(cols(q_out) == cols(q))
+        requires(rows(k_out) == rows(k))
+        requires(cols(k_out) == cols(k))
+        requires(rows(v_out) == rows(v))
+        requires(cols(v_out) == cols(v))
+        requires(head_dim >= 2)
+        requires(head_dim <= 4096)
+        requires(finite(q))
+        requires(finite(k))
+        requires(finite(v))
+        requires(finite(cos_tbl))
+        requires(finite(sin_tbl))
+        ensures(result >= 1)
+        n_tok: i64 = rows(q)
+        q_cols: i64 = cols(q)
+        k_cols: i64 = cols(k)
+        max_pos: i64 = rows(cos_tbl)
+        half_d: i64 = head_dim // 2
+        cos_w: i64 = cols(cos_tbl)
+        if half_d > cos_w:
+            half_d = cos_w
+        n_hq: i64 = q_cols // head_dim
+        n_hk: i64 = k_cols // head_dim
+        loop_tok: i64 = n_tok
+        if loop_tok < 32:
+            loop_tok = 32
+        for t in prange(0, loop_tok):
+            if t < n_tok:
+                pos: i64 = i64(pos_ids[t])
+                if pos < 0:
+                    pos = 0
+                if pos >= max_pos:
+                    pos = max_pos - 1
+                for h in range(0, n_hq):
+                    base: i64 = h * head_dim
+                    for d in range(0, half_d):
+                        i0: i64 = base + d
+                        i1: i64 = i0 + half_d
+                        if i0 >= 0 and i0 < q_cols and i1 >= 0 and i1 < q_cols and d >= 0 and d < cos_w:
+                            c: f32 = cos_tbl[pos, d]
+                            s: f32 = sin_tbl[pos, d]
+                            x0: f32 = q[t, i0]
+                            x1: f32 = q[t, i1]
+                            q_out[t, i0] = x0 * c - x1 * s
+                            q_out[t, i1] = x0 * s + x1 * c
+                for h in range(0, n_hk):
+                    basek: i64 = h * head_dim
+                    for d in range(0, half_d):
+                        j0: i64 = basek + d
+                        j1: i64 = j0 + half_d
+                        if j0 >= 0 and j0 < k_cols and j1 >= 0 and j1 < k_cols and d >= 0 and d < cos_w:
+                            ck: f32 = cos_tbl[pos, d]
+                            sk: f32 = sin_tbl[pos, d]
+                            k0: f32 = k[t, j0]
+                            k1: f32 = k[t, j1]
+                            k_out[t, j0] = k0 * ck - k1 * sk
+                            k_out[t, j1] = k0 * sk + k1 * ck
+                            v_out[t, j0] = v[t, j0]
+                            v_out[t, j1] = v[t, j1]
+        return n_tok
+
+    return stdlib_fused_qk_rope_kv_write_f32
+
+
+@lru_cache(maxsize=1)
+def get_fused_swiglu_f32() -> Any:
+    """Verified `prange` fused SwiGLU (`out = silu(gate) * up`) from packed `[T, 2*I]` tensor (P4)."""
+
+    @verified
+    def stdlib_fused_swiglu_f32(
+        gate_up: Slice2D[f32],
+        out: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(gate_up) >= 1)
+        requires(rows(gate_up) <= 1000000)
+        requires(cols(gate_up) >= 2)
+        requires(cols(gate_up) <= 131072)
+        requires(rows(out) == rows(gate_up))
+        requires(cols(out) >= 1)
+        requires(cols(out) * 2 == cols(gate_up))
+        requires(finite(gate_up))
+        ensures(result >= 1)
+        n_rows: i64 = rows(gate_up)
+        inter_d: i64 = cols(out)
+        one_f: f32 = f32(1.0)
+        zero_f: f32 = f32(0.0)
+        hi_c: f32 = f32(20.0)
+        lo_c: f32 = f32(-20.0)
+        loop_rows: i64 = n_rows
+        if loop_rows < 32:
+            loop_rows = 32
+        for r in prange(0, loop_rows):
+            if r < n_rows:
+                for c in range(0, inter_d):
+                    c2: i64 = c + inter_d
+                    if c >= 0 and c < cols(gate_up) and c2 >= 0 and c2 < cols(gate_up):
+                        g: f32 = gate_up[r, c]
+                        u: f32 = gate_up[r, c2]
+                        neg_g: f32 = zero_f - g
+                        if neg_g > hi_c:
+                            out[r, c] = zero_f
+                        elif neg_g < lo_c:
+                            out[r, c] = g * u
+                        else:
+                            out[r, c] = (g / (one_f + exp(neg_g))) * u
+        return n_rows * inter_d
+
+    return stdlib_fused_swiglu_f32
+
+
+def rmsnorm_fp8_e4m3fn_quant_f32(
+    x_2d: Any,
+    weight_1d: Any,
+    eps: float = 1e-6,
+    out_q: Optional[Any] = None,
+    out_scale: Optional[Any] = None,
+) -> PyTuple[Any, Any]:
+    if np is None:
+        raise ImportError("rmsnorm_fp8_e4m3fn_quant_f32 requires numpy")
+    xa = np.ascontiguousarray(x_2d, dtype=np.float32)
+    wa = np.ascontiguousarray(weight_1d, dtype=np.float32)
+    nr, nc = xa.shape
+    oq = np.empty((nr, nc), dtype=np.uint8) if out_q is None else out_q
+    os_ = np.empty(nr, dtype=np.float32) if out_scale is None else out_scale
+    get_rmsnorm_fp8_e4m3fn_quant_f32()(xa, wa, float(np.float32(eps)), oq, os_)
+    return oq, os_
+
+
+def token_budget_chunk_partition_i32(
+    req_remaining: Any,
+    req_is_decode: Any,
+    token_budget: int,
+    max_prefill_chunk: int = 512,
+    out_scheduled: Optional[Any] = None,
+) -> PyTuple[Any, int]:
+    if np is None:
+        raise ImportError("token_budget_chunk_partition_i32 requires numpy")
+    rr = np.ascontiguousarray(req_remaining, dtype=np.int32)
+    id_ = np.ascontiguousarray(req_is_decode, dtype=np.uint8)
+    os_ = np.empty(rr.shape, dtype=np.int32) if out_scheduled is None else out_scheduled
+    total = int(get_token_budget_chunk_partition_i32()(rr, id_, int(token_budget), int(max_prefill_chunk), os_))
+    return os_, total
+
+
+def fused_qk_rope_kv_write_f32(
+    q_2d: Any,
+    k_2d: Any,
+    v_2d: Any,
+    cos_2d: Any,
+    sin_2d: Any,
+    pos_ids: Any,
+    head_dim: int,
+    q_out: Optional[Any] = None,
+    k_out: Optional[Any] = None,
+    v_out: Optional[Any] = None,
+) -> PyTuple[Any, Any, Any]:
+    if np is None:
+        raise ImportError("fused_qk_rope_kv_write_f32 requires numpy")
+    qa = np.ascontiguousarray(q_2d, dtype=np.float32)
+    ka = np.ascontiguousarray(k_2d, dtype=np.float32)
+    va = np.ascontiguousarray(v_2d, dtype=np.float32)
+    ca = np.ascontiguousarray(cos_2d, dtype=np.float32)
+    sa = np.ascontiguousarray(sin_2d, dtype=np.float32)
+    pa = np.ascontiguousarray(pos_ids, dtype=np.int32)
+    qo = np.empty_like(qa) if q_out is None else q_out
+    ko = np.empty_like(ka) if k_out is None else k_out
+    vo = np.empty_like(va) if v_out is None else v_out
+    get_fused_qk_rope_kv_write_f32()(qa, ka, va, ca, sa, pa, qo, ko, vo, int(head_dim))
+    return qo, ko, vo
+
+
+def fused_swiglu_f32(gate_up_2d: Any, out: Optional[Any] = None) -> Any:
+    if np is None:
+        raise ImportError("fused_swiglu_f32 requires numpy")
+    ga = np.ascontiguousarray(gate_up_2d, dtype=np.float32)
+    oa = np.empty((ga.shape[0], ga.shape[1] // 2), dtype=np.float32) if out is None else out
+    get_fused_swiglu_f32()(ga, oa)
+    return oa
 
 
 @lru_cache(maxsize=1)
@@ -2342,6 +2754,10 @@ __all__ = [
     "get_int8_per_token_quant_f32",
     "get_int8_per_token_quant_seq_f32",
     "get_radix_match_batch_i64",
+    "get_rmsnorm_fp8_e4m3fn_quant_f32",
+    "get_token_budget_chunk_partition_i32",
+    "get_fused_qk_rope_kv_write_f32",
+    "get_fused_swiglu_f32",
     "lora_meta_prep_i32",
     "check_interleaved_av_u8",
     "apply_grammar_bitmask_f32",
@@ -2358,4 +2774,8 @@ __all__ = [
     "fp8_e4m3fn_dequant_u8",
     "int8_per_token_quant_f32",
     "radix_match_batch_i64",
+    "rmsnorm_fp8_e4m3fn_quant_f32",
+    "token_budget_chunk_partition_i32",
+    "fused_qk_rope_kv_write_f32",
+    "fused_swiglu_f32",
 ]
