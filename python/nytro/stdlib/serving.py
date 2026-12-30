@@ -839,6 +839,455 @@ def get_gguf_q4_0_requant_f32() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_q4_0_q8_0_gemv_f32() -> Any:
+    """Verified `prange` Q4_0 x Q8_0 quantized dot-product GEMV (`llama.cpp`-style block-32).
+
+    `w_q4` holds unpacked `i8` nibbles in `[-8, 7]` (`[N, K]`), `w_scale` holds `[N, K//32]` `f32`,
+    `x_q8` holds `i8` activations in `[-127, 127]` (`[K]`), `x_scale` holds `[K//32]` `f32`.
+    Accumulates each 32-element block in exact `i32` before scaling to `f64` -> `out[n]`.
+    """
+
+    @verified
+    def stdlib_q4_0_q8_0_gemv_f32(
+        w_q4: Slice2D[i8],
+        w_scale: Slice2D[f32],
+        x_q8: Slice[i8],
+        x_scale: Slice[f32],
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(rows(w_q4) >= 1)
+        requires(rows(w_q4) <= 262144)
+        requires(cols(w_q4) >= 32)
+        requires(cols(w_q4) <= 131072)
+        requires(rows(w_scale) == rows(w_q4))
+        requires(cols(w_scale) >= 1)
+        requires(cols(w_scale) * 32 == cols(w_q4))
+        requires(len(x_q8) == cols(w_q4))
+        requires(len(x_scale) == cols(w_scale))
+        requires(len(out) == rows(w_q4))
+        requires(finite(w_scale))
+        requires(finite(x_scale))
+        ensures(result >= 1)
+        n_rows: i64 = rows(w_q4)
+        k_cols: i64 = cols(w_q4)
+        n_blks: i64 = cols(w_scale)
+        loop_rows: i64 = n_rows
+        if loop_rows < 32:
+            loop_rows = 32
+        for n in prange(0, loop_rows):
+            if n < n_rows:
+                acc: f64 = 0.0
+                for b in range(0, n_blks):
+                    base: i64 = b * 32
+                    isum: i32 = i32(0)
+                    for j in range(0, 32):
+                        idx: i64 = base + j
+                        if idx >= 0 and idx < k_cols:
+                            isum = isum + i32(w_q4[n, idx]) * i32(x_q8[idx])
+                    acc = acc + f64(isum) * f64(w_scale[n, b]) * f64(x_scale[b])
+                out[n] = f32(acc)
+        return n_rows
+
+    return stdlib_q4_0_q8_0_gemv_f32
+
+
+@lru_cache(maxsize=1)
+def get_fused_qk_rope_kv_write_fp8() -> Any:
+    """Verified `prange` fused half-rotated RoPE (Q+K) + OCP FP8 E4M3FN paged-KV write (P3 FP8).
+
+    Cuts KV-cache footprint 50% vs FP16 (75% vs FP32) in a single fused pass:
+      - Writes rotated `q_out` (`f32`), rotated `k_out` (`f32`), and quantized `k_fp8`/`v_fp8` (`u8`)
+        with per-token scales `k_scale`/`v_scale` (`f32`).
+    """
+
+    @verified
+    def stdlib_fused_qk_rope_kv_write_fp8(
+        q: Slice2D[f32],
+        k: Slice2D[f32],
+        v: Slice2D[f32],
+        cos_tbl: Slice2D[f32],
+        sin_tbl: Slice2D[f32],
+        pos_ids: Slice[i32],
+        q_out: MutSlice2D[f32],
+        k_fp8: MutSlice2D[u8],
+        v_fp8: MutSlice2D[u8],
+        k_scale: MutSlice[f32],
+        v_scale: MutSlice[f32],
+        head_dim: i64,
+    ) -> i64:
+        requires(rows(q) >= 1)
+        requires(rows(q) <= 131072)
+        requires(cols(q) >= 2)
+        requires(cols(q) <= 16384)
+        requires(rows(k) == rows(q))
+        requires(cols(k) >= 2)
+        requires(cols(k) <= 4096)
+        requires(rows(v) == rows(q))
+        requires(cols(v) == cols(k))
+        requires(rows(cos_tbl) >= 1)
+        requires(rows(cos_tbl) <= 131072)
+        requires(cols(cos_tbl) >= 1)
+        requires(cols(cos_tbl) <= 4096)
+        requires(rows(sin_tbl) == rows(cos_tbl))
+        requires(cols(sin_tbl) == cols(cos_tbl))
+        requires(len(pos_ids) == rows(q))
+        requires(rows(q_out) == rows(q))
+        requires(cols(q_out) == cols(q))
+        requires(rows(k_fp8) == rows(k))
+        requires(cols(k_fp8) == cols(k))
+        requires(rows(v_fp8) == rows(v))
+        requires(cols(v_fp8) == cols(v))
+        requires(len(k_scale) == rows(q))
+        requires(len(v_scale) == rows(q))
+        requires(head_dim >= 2)
+        requires(head_dim <= 4096)
+        requires(finite(q))
+        requires(finite(k))
+        requires(finite(v))
+        requires(finite(cos_tbl))
+        requires(finite(sin_tbl))
+        ensures(result >= 1)
+        n_tok: i64 = rows(q)
+        q_cols: i64 = cols(q)
+        k_cols: i64 = cols(k)
+        max_pos: i64 = rows(cos_tbl)
+        half_d: i64 = head_dim // 2
+        cos_w: i64 = cols(cos_tbl)
+        if half_d > cos_w:
+            half_d = cos_w
+        n_hq: i64 = q_cols // head_dim
+        n_hk: i64 = k_cols // head_dim
+        inv_448: f32 = f32(1.0 / 448.0)
+        min_scale: f32 = f32(1e-12)
+        loop_tok: i64 = n_tok
+        if loop_tok < 32:
+            loop_tok = 32
+        for t in prange(0, loop_tok):
+            if t < n_tok:
+                k_rot: LocalArray[f32, 4096] = local_array(f32, 4096)
+                pos: i64 = i64(pos_ids[t])
+                if pos < 0:
+                    pos = 0
+                if pos >= max_pos:
+                    pos = max_pos - 1
+                for h in range(0, n_hq):
+                    base: i64 = h * head_dim
+                    for d in range(0, half_d):
+                        i0: i64 = base + d
+                        i1: i64 = i0 + half_d
+                        if i0 >= 0 and i0 < q_cols and i1 >= 0 and i1 < q_cols and d >= 0 and d < cos_w:
+                            c: f32 = cos_tbl[pos, d]
+                            s: f32 = sin_tbl[pos, d]
+                            x0: f32 = q[t, i0]
+                            x1: f32 = q[t, i1]
+                            q_out[t, i0] = x0 * c - x1 * s
+                            q_out[t, i1] = x0 * s + x1 * c
+                amax_k: f32 = f32(0.0)
+                amax_v: f32 = f32(0.0)
+                for h in range(0, n_hk):
+                    basek: i64 = h * head_dim
+                    for d in range(0, half_d):
+                        j0: i64 = basek + d
+                        j1: i64 = j0 + half_d
+                        if j0 >= 0 and j0 < 4096 and j0 < k_cols and j1 >= 0 and j1 < 4096 and j1 < k_cols and d >= 0 and d < cos_w:
+                            ck: f32 = cos_tbl[pos, d]
+                            sk: f32 = sin_tbl[pos, d]
+                            k0: f32 = k[t, j0]
+                            k1: f32 = k[t, j1]
+                            rk0: f32 = k0 * ck - k1 * sk
+                            rk1: f32 = k0 * sk + k1 * ck
+                            k_rot[j0] = rk0
+                            k_rot[j1] = rk1
+                            ak0: f32 = rk0
+                            if ak0 < f32(0.0):
+                                ak0 = f32(0.0) - ak0
+                            ak1: f32 = rk1
+                            if ak1 < f32(0.0):
+                                ak1 = f32(0.0) - ak1
+                            if ak0 > amax_k:
+                                amax_k = ak0
+                            if ak1 > amax_k:
+                                amax_k = ak1
+                            av0: f32 = v[t, j0]
+                            if av0 < f32(0.0):
+                                av0 = f32(0.0) - av0
+                            av1: f32 = v[t, j1]
+                            if av1 < f32(0.0):
+                                av1 = f32(0.0) - av1
+                            if av0 > amax_v:
+                                amax_v = av0
+                            if av1 > amax_v:
+                                amax_v = av1
+                sk_val: f32 = amax_k * inv_448
+                if sk_val < min_scale:
+                    sk_val = min_scale
+                inv_sk: f32 = f32(1.0e12)
+                if sk_val > 0.0:
+                    inv_sk = f32(1.0) / sk_val
+                elif sk_val < 0.0:
+                    inv_sk = f32(1.0) / sk_val
+                k_scale[t] = sk_val
+
+                sv_val: f32 = amax_v * inv_448
+                if sv_val < min_scale:
+                    sv_val = min_scale
+                inv_sv: f32 = f32(1.0e12)
+                if sv_val > 0.0:
+                    inv_sv = f32(1.0) / sv_val
+                elif sv_val < 0.0:
+                    inv_sv = f32(1.0) / sv_val
+                v_scale[t] = sv_val
+
+                for c_idx in range(0, k_cols):
+                    if c_idx >= 0 and c_idx < 4096:
+                        # Quantize rotated K -> E4M3FN
+                        xv: f32 = k_rot[c_idx] * inv_sk
+                        sgn: i64 = 0
+                        ax: f32 = xv
+                        if xv < f32(0.0):
+                            sgn = 128
+                            ax = f32(0.0) - xv
+                        if ax >= f32(448.0):
+                            k_fp8[t, c_idx] = u8(sgn | 126)
+                        elif ax < f32(0.015625):
+                            ms: i64 = i64(ax * f32(512.0) + f32(0.5))
+                            if ms < 0:
+                                ms = 0
+                            if ms > 7:
+                                ms = 7
+                            k_fp8[t, c_idx] = u8(sgn | ms)
+                        else:
+                            ev: i64 = 0
+                            zv: f32 = ax
+                            if zv >= f32(256.0):
+                                zv = zv * f32(0.00390625)
+                                ev = ev + 8
+                            if zv >= f32(16.0):
+                                zv = zv * f32(0.0625)
+                                ev = ev + 4
+                            if zv >= f32(4.0):
+                                zv = zv * f32(0.25)
+                                ev = ev + 2
+                            if zv >= f32(2.0):
+                                zv = zv * f32(0.5)
+                                ev = ev + 1
+                            if zv < f32(0.0625):
+                                zv = zv * f32(16.0)
+                                ev = ev - 4
+                            if zv < f32(0.25):
+                                zv = zv * f32(4.0)
+                                ev = ev - 2
+                            if zv < f32(0.5):
+                                zv = zv * f32(2.0)
+                                ev = ev - 1
+                            if zv < f32(1.0):
+                                zv = zv * f32(2.0)
+                                ev = ev - 1
+                            mm: i64 = i64((zv - f32(1.0)) * f32(8.0) + f32(0.5))
+                            if mm >= 8:
+                                mm = 0
+                                ev = ev + 1
+                            if mm < 0:
+                                mm = 0
+                            biased: i64 = ev + 7
+                            if biased >= 15:
+                                if mm >= 7:
+                                    mm = 6
+                                k_fp8[t, c_idx] = u8(sgn | 120 | mm)
+                            elif biased <= 0:
+                                k_fp8[t, c_idx] = u8(sgn)
+                            else:
+                                k_fp8[t, c_idx] = u8(sgn | (biased << 3) | mm)
+                        # Quantize V -> E4M3FN
+                        xvv: f32 = v[t, c_idx] * inv_sv
+                        sgnv: i64 = 0
+                        axv: f32 = xvv
+                        if xvv < f32(0.0):
+                            sgnv = 128
+                            axv = f32(0.0) - xvv
+                        if axv >= f32(448.0):
+                            v_fp8[t, c_idx] = u8(sgnv | 126)
+                        elif axv < f32(0.015625):
+                            msv: i64 = i64(axv * f32(512.0) + f32(0.5))
+                            if msv < 0:
+                                msv = 0
+                            if msv > 7:
+                                msv = 7
+                            v_fp8[t, c_idx] = u8(sgnv | msv)
+                        else:
+                            evv: i64 = 0
+                            zvv: f32 = axv
+                            if zvv >= f32(256.0):
+                                zvv = zvv * f32(0.00390625)
+                                evv = evv + 8
+                            if zvv >= f32(16.0):
+                                zvv = zvv * f32(0.0625)
+                                evv = evv + 4
+                            if zvv >= f32(4.0):
+                                zvv = zvv * f32(0.25)
+                                evv = evv + 2
+                            if zvv >= f32(2.0):
+                                zvv = zvv * f32(0.5)
+                                evv = evv + 1
+                            if zvv < f32(0.0625):
+                                zvv = zvv * f32(16.0)
+                                evv = evv - 4
+                            if zvv < f32(0.25):
+                                zvv = zvv * f32(4.0)
+                                evv = evv - 2
+                            if zvv < f32(0.5):
+                                zvv = zvv * f32(2.0)
+                                evv = evv - 1
+                            if zvv < f32(1.0):
+                                zvv = zvv * f32(2.0)
+                                evv = evv - 1
+                            mmv: i64 = i64((zvv - f32(1.0)) * f32(8.0) + f32(0.5))
+                            if mmv >= 8:
+                                mmv = 0
+                                evv = evv + 1
+                            if mmv < 0:
+                                mmv = 0
+                            biasedv: i64 = evv + 7
+                            if biasedv >= 15:
+                                if mmv >= 7:
+                                    mmv = 6
+                                v_fp8[t, c_idx] = u8(sgnv | 120 | mmv)
+                            elif biasedv <= 0:
+                                v_fp8[t, c_idx] = u8(sgnv)
+                            else:
+                                v_fp8[t, c_idx] = u8(sgnv | (biasedv << 3) | mmv)
+        return n_tok
+
+    return stdlib_fused_qk_rope_kv_write_fp8
+
+
+@lru_cache(maxsize=1)
+def get_residual_add_rmsnorm_f32() -> Any:
+    """Verified `prange` fused `h = x + residual; out = rmsnorm(h) * weight` (P4).
+
+    Eliminates 2 full `[R, D]` global-memory round-trips per transformer block.
+    """
+
+    @verified
+    def stdlib_residual_add_rmsnorm_f32(
+        x: Slice2D[f32],
+        residual: Slice2D[f32],
+        weight: Slice[f32],
+        eps: f32,
+        out_res: MutSlice2D[f32],
+        out_norm: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(x) >= 1)
+        requires(rows(x) <= 1000000)
+        requires(cols(x) >= 1)
+        requires(cols(x) <= 65536)
+        requires(rows(residual) == rows(x))
+        requires(cols(residual) == cols(x))
+        requires(len(weight) == cols(x))
+        requires(rows(out_res) == rows(x))
+        requires(cols(out_res) == cols(x))
+        requires(rows(out_norm) == rows(x))
+        requires(cols(out_norm) == cols(x))
+        requires(finite(x))
+        requires(finite(residual))
+        requires(finite(weight))
+        requires(finite(eps))
+        requires(eps > 0.0)
+        ensures(result >= 1)
+        n_rows: i64 = rows(x)
+        n_cols: i64 = cols(x)
+        inv_n: f64 = 1.0 / f64(n_cols)
+        loop_rows: i64 = n_rows
+        if loop_rows < 32:
+            loop_rows = 32
+        for r in prange(0, loop_rows):
+            if r < n_rows:
+                sum_sq: f64 = 0.0
+                for c in range(0, n_cols):
+                    h: f32 = x[r, c] + residual[r, c]
+                    out_res[r, c] = h
+                    hd: f64 = f64(h)
+                    sum_sq = sum_sq + hd * hd
+                denom_sq: f64 = sum_sq * inv_n + f64(eps)
+                rstd: f32 = f32(1.0)
+                if denom_sq > 0.0:
+                    rstd = f32(1.0 / sqrt(denom_sq))
+                for c in range(0, n_cols):
+                    out_norm[r, c] = out_res[r, c] * rstd * weight[c]
+        return n_rows * n_cols
+
+    return stdlib_residual_add_rmsnorm_f32
+
+
+def q4_0_q8_0_gemv_f32(
+    w_q4: Any,
+    w_scale: Any,
+    x_q8: Any,
+    x_scale: Any,
+    out: Optional[Any] = None,
+) -> Any:
+    if np is None:
+        raise ImportError("q4_0_q8_0_gemv_f32 requires numpy")
+    wq = np.ascontiguousarray(w_q4, dtype=np.int8)
+    ws = np.ascontiguousarray(w_scale, dtype=np.float32)
+    xq = np.ascontiguousarray(x_q8, dtype=np.int8)
+    xs = np.ascontiguousarray(x_scale, dtype=np.float32)
+    oa = np.empty(wq.shape[0], dtype=np.float32) if out is None else out
+    get_q4_0_q8_0_gemv_f32()(wq, ws, xq, xs, oa)
+    return oa
+
+
+def fused_qk_rope_kv_write_fp8(
+    q_2d: Any,
+    k_2d: Any,
+    v_2d: Any,
+    cos_2d: Any,
+    sin_2d: Any,
+    pos_ids: Any,
+    head_dim: int,
+    q_out: Optional[Any] = None,
+    k_fp8: Optional[Any] = None,
+    v_fp8: Optional[Any] = None,
+    k_scale: Optional[Any] = None,
+    v_scale: Optional[Any] = None,
+) -> PyTuple[Any, Any, Any, Any, Any]:
+    if np is None:
+        raise ImportError("fused_qk_rope_kv_write_fp8 requires numpy")
+    qa = np.ascontiguousarray(q_2d, dtype=np.float32)
+    ka = np.ascontiguousarray(k_2d, dtype=np.float32)
+    va = np.ascontiguousarray(v_2d, dtype=np.float32)
+    ca = np.ascontiguousarray(cos_2d, dtype=np.float32)
+    sa = np.ascontiguousarray(sin_2d, dtype=np.float32)
+    pa = np.ascontiguousarray(pos_ids, dtype=np.int32)
+    qo = np.empty_like(qa) if q_out is None else q_out
+    kf = np.empty(ka.shape, dtype=np.uint8) if k_fp8 is None else k_fp8
+    vf = np.empty(va.shape, dtype=np.uint8) if v_fp8 is None else v_fp8
+    ks = np.empty(qa.shape[0], dtype=np.float32) if k_scale is None else k_scale
+    vs = np.empty(qa.shape[0], dtype=np.float32) if v_scale is None else v_scale
+    get_fused_qk_rope_kv_write_fp8()(qa, ka, va, ca, sa, pa, qo, kf, vf, ks, vs, int(head_dim))
+    return qo, kf, vf, ks, vs
+
+
+def residual_add_rmsnorm_f32(
+    x_2d: Any,
+    residual_2d: Any,
+    weight_1d: Any,
+    eps: float = 1e-6,
+    out_res: Optional[Any] = None,
+    out_norm: Optional[Any] = None,
+) -> PyTuple[Any, Any]:
+    if np is None:
+        raise ImportError("residual_add_rmsnorm_f32 requires numpy")
+    xa = np.ascontiguousarray(x_2d, dtype=np.float32)
+    ra = np.ascontiguousarray(residual_2d, dtype=np.float32)
+    wa = np.ascontiguousarray(weight_1d, dtype=np.float32)
+    ores = np.empty_like(xa) if out_res is None else out_res
+    onorm = np.empty_like(xa) if out_norm is None else out_norm
+    get_residual_add_rmsnorm_f32()(xa, ra, wa, float(np.float32(eps)), ores, onorm)
+    return ores, onorm
+
+
+@lru_cache(maxsize=1)
 def get_rmsnorm_fp8_e4m3fn_quant_f32() -> Any:
     """Verified `prange` fused RMSNorm + OCP FP8 E4M3FN `satfinite` quantize (P0).
 
@@ -2758,6 +3207,9 @@ __all__ = [
     "get_token_budget_chunk_partition_i32",
     "get_fused_qk_rope_kv_write_f32",
     "get_fused_swiglu_f32",
+    "get_q4_0_q8_0_gemv_f32",
+    "get_fused_qk_rope_kv_write_fp8",
+    "get_residual_add_rmsnorm_f32",
     "lora_meta_prep_i32",
     "check_interleaved_av_u8",
     "apply_grammar_bitmask_f32",
@@ -2778,4 +3230,7 @@ __all__ = [
     "token_budget_chunk_partition_i32",
     "fused_qk_rope_kv_write_f32",
     "fused_swiglu_f32",
+    "q4_0_q8_0_gemv_f32",
+    "fused_qk_rope_kv_write_fp8",
+    "residual_add_rmsnorm_f32",
 ]
