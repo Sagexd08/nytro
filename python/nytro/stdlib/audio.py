@@ -1032,6 +1032,94 @@ def resample_linear_f32(samples: Any, out_len: int) -> Any:
     return list(out_py)
 
 
+@lru_cache(maxsize=1)
+def get_planar_interleave_pcm16_le_u8() -> Any:
+    """Verified `prange` planar `[C, N]` float32 interleave + optional peak-norm + LE PCM16 encode.
+
+    Uses exact `int32_shift` rounding: clamp `[-1, 1 - 2^-24]`, scale `* 2^31`, round half-to-even,
+    shift `>> 16`, write interleaved LE bytes into `out[i, c * 2 .. c * 2 + 1]`.
+    """
+
+    @verified
+    def stdlib_planar_interleave_pcm16_le_u8(
+        planar: Slice2D[f32],
+        gain: f32,
+        out: MutSlice2D[u8],
+    ) -> i64:
+        requires(rows(planar) >= 1)
+        requires(rows(planar) <= 32)
+        requires(cols(planar) >= 1)
+        requires(cols(planar) <= 50000000)
+        requires(rows(out) == cols(planar))
+        requires(cols(out) == rows(planar) * 2)
+        requires(finite(planar))
+        requires(finite(gain))
+        ensures(result >= 1)
+        n_ch: i64 = rows(planar)
+        n_samp: i64 = cols(planar)
+        lo_c: f32 = f32(-1.0)
+        hi_c: f32 = f32(0.9999999403953552)  # 1.0 - 2^-24
+        scale31: f64 = 2147483648.0
+        for i in prange(0, n_samp):
+            for c in range(0, n_ch):
+                v: f32 = planar[c, i] * gain
+                if v < lo_c:
+                    v = lo_c
+                if v > hi_c:
+                    v = hi_c
+                s: f64 = f64(v) * scale31
+                q32: i64 = 0
+                if s >= 2147483647.0:
+                    q32 = 2147483647
+                elif s <= -2147483648.0:
+                    q32 = -2147483648
+                elif s >= 0.0:
+                    q32 = i64(s + 0.5)
+                else:
+                    q32 = i64(s - 0.5)
+                q16: i64 = q32 >> 16
+                if q16 < -32768:
+                    q16 = -32768
+                if q16 > 32767:
+                    q16 = 32767
+                u16_v: i64 = q16 & 65535
+                ob: i64 = c * 2
+                if ob >= 0 and ob + 1 < cols(out):
+                    out[i, ob] = u8(u16_v & 255)
+                    out[i, ob + 1] = u8((u16_v >> 8) & 255)
+        return n_samp * n_ch
+
+    return stdlib_planar_interleave_pcm16_le_u8
+
+
+def planar_interleave_pcm16_bytes(
+    planar_audio: Any,
+    peak_normalize_target: Optional[float] = None,
+) -> bytes:
+    """Fuse optional peak normalization + planar `[C, N]` interleaving + LE PCM16 encoding."""
+    if np is None:
+        raise ImportError("planar_interleave_pcm16_bytes requires numpy")
+    arr = np.ascontiguousarray(planar_audio, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D planar audio [C, N], got shape {arr.shape}")
+    n_ch, n_samp = int(arr.shape[0]), int(arr.shape[1])
+    if n_ch == 0 or n_samp == 0:
+        return b""
+    gain = 1.0
+    if peak_normalize_target is not None:
+        tgt = float(peak_normalize_target)
+        if not math.isfinite(tgt) or tgt <= 0.0:
+            raise ValueError(f"peak_normalize_target must be finite and > 0, got {tgt}")
+        peak = float(np.max(np.abs(arr)))
+        if peak > 0.0:
+            gain = tgt / peak
+    out = np.empty((n_samp, n_ch * 2), dtype=np.uint8)
+    get_planar_interleave_pcm16_le_u8()(arr, float(np.float32(gain)), out)
+    return out.tobytes()
+
+
 def float32_to_pcm16_bytes(samples: Any, *, mode: str = "int32_shift") -> bytes:
     """Fused single-pass `f32 -> LE PCM16 bytes` supporting explicit rounding/scale contracts:
     - `"int32_shift"` (default): clamp `[-1, 1]`, `* 2^31`, `rint`, `>> 16` (`vllm-omni` `utils/audio.py`)
@@ -7594,6 +7682,8 @@ __all__ = [
     "get_lfr_cmvn_f32",
     "get_kaldi_fbank_lfr_cmvn_f32",
     "get_kaldi_fbank_lfr_cmvn_ring_f32",
+    "get_planar_interleave_pcm16_le_u8",
+    "planar_interleave_pcm16_bytes",
     "get_whisper_rfft400_mel_pad_f32",
     "pcm_clamp_f32",
     "preemphasis_f32",
