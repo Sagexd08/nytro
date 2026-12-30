@@ -860,8 +860,43 @@ def get_fp8_e4m3fn_quant_f32() -> Any:
         inv_448: f32 = f32(1.0 / 448.0)
         min_scale: f32 = f32(1e-12)
         for r in prange(0, n_rows):
-            amax: f32 = f32(0.0)
-            for c in range(0, n_cols):
+            amax0: f32 = f32(0.0)
+            amax1: f32 = f32(0.0)
+            amax2: f32 = f32(0.0)
+            amax3: f32 = f32(0.0)
+            n4_cnt: i64 = n_cols // 4
+            n4: i64 = n4_cnt * 4
+            for q4 in range(0, n4_cnt):
+                c4: i64 = q4 * 4
+                if c4 >= 0 and c4 + 3 < n_cols:
+                    v0: f32 = src[r, c4]
+                    v1: f32 = src[r, c4 + 1]
+                    v2: f32 = src[r, c4 + 2]
+                    v3: f32 = src[r, c4 + 3]
+                    if v0 < f32(0.0):
+                        v0 = f32(0.0) - v0
+                    if v1 < f32(0.0):
+                        v1 = f32(0.0) - v1
+                    if v2 < f32(0.0):
+                        v2 = f32(0.0) - v2
+                    if v3 < f32(0.0):
+                        v3 = f32(0.0) - v3
+                    if v0 > amax0:
+                        amax0 = v0
+                    if v1 > amax1:
+                        amax1 = v1
+                    if v2 > amax2:
+                        amax2 = v2
+                    if v3 > amax3:
+                        amax3 = v3
+            amax: f32 = amax0
+            if amax1 > amax:
+                amax = amax1
+            if amax2 > amax:
+                amax = amax2
+            if amax3 > amax:
+                amax = amax3
+            for c in range(n4, n_cols):
                 v: f32 = src[r, c]
                 if v < f32(0.0):
                     v = f32(0.0) - v
@@ -1001,8 +1036,43 @@ def get_int8_per_token_quant_seq_f32() -> Any:
         inv_127: f32 = f32(1.0 / 127.0)
         min_scale: f32 = f32(1e-12)
         for r in range(0, n_rows):
-            amax: f32 = f32(0.0)
-            for c in range(0, n_cols):
+            amax0: f32 = f32(0.0)
+            amax1: f32 = f32(0.0)
+            amax2: f32 = f32(0.0)
+            amax3: f32 = f32(0.0)
+            n4_cnt: i64 = n_cols // 4
+            n4: i64 = n4_cnt * 4
+            for q4 in range(0, n4_cnt):
+                c4: i64 = q4 * 4
+                if c4 >= 0 and c4 + 3 < n_cols:
+                    v0: f32 = src[r, c4]
+                    v1: f32 = src[r, c4 + 1]
+                    v2: f32 = src[r, c4 + 2]
+                    v3: f32 = src[r, c4 + 3]
+                    if v0 < f32(0.0):
+                        v0 = f32(0.0) - v0
+                    if v1 < f32(0.0):
+                        v1 = f32(0.0) - v1
+                    if v2 < f32(0.0):
+                        v2 = f32(0.0) - v2
+                    if v3 < f32(0.0):
+                        v3 = f32(0.0) - v3
+                    if v0 > amax0:
+                        amax0 = v0
+                    if v1 > amax1:
+                        amax1 = v1
+                    if v2 > amax2:
+                        amax2 = v2
+                    if v3 > amax3:
+                        amax3 = v3
+            amax: f32 = amax0
+            if amax1 > amax:
+                amax = amax1
+            if amax2 > amax:
+                amax = amax2
+            if amax3 > amax:
+                amax = amax3
+            for c in range(n4, n_cols):
                 v: f32 = src[r, c]
                 if v < f32(0.0):
                     v = f32(0.0) - v
@@ -1023,13 +1093,12 @@ def get_int8_per_token_quant_seq_f32() -> Any:
                     xf = f32(1.5)
                 if xf > f32(255.5):
                     xf = f32(255.5)
-                qu: i64 = i64(xf)
-                if qu < 1:
-                    qu = 1
-                if qu > 255:
-                    qu = 255
-                qi: i64 = qu - 128
-                out_q[r, c] = i8(qi)
+                qu: i32 = i32(xf)
+                if qu < i32(1):
+                    qu = i32(1)
+                if qu > i32(255):
+                    qu = i32(255)
+                out_q[r, c] = i8(qu - i32(128))
         return n_rows * n_cols
 
     return stdlib_int8_per_token_quant_seq_f32
@@ -1058,36 +1127,74 @@ def get_int8_per_token_quant_f32() -> Any:
         n_cols: i64 = cols(src)
         inv_127: f32 = f32(1.0 / 127.0)
         min_scale: f32 = f32(1e-12)
-        for r in prange(0, n_rows):
-            amax: f32 = f32(0.0)
-            for c in range(0, n_cols):
-                v: f32 = src[r, c]
-                if v < f32(0.0):
-                    v = f32(0.0) - v
-                if v > amax:
-                    amax = v
-            scale: f32 = amax * inv_127
-            if scale < min_scale:
-                scale = min_scale
-            inv_s: f32 = f32(1.0e12)
-            if scale > 0.0:
-                inv_s = f32(1.0) / scale
-            elif scale < 0.0:
-                inv_s = f32(1.0) / scale
-            out_scale[r] = scale
-            for c in range(0, n_cols):
-                xf: f32 = src[r, c] * inv_s + f32(128.5)
-                if xf < f32(1.5):
-                    xf = f32(1.5)
-                if xf > f32(255.5):
-                    xf = f32(255.5)
-                qu: i64 = i64(xf)
-                if qu < 1:
-                    qu = 1
-                if qu > 255:
-                    qu = 255
-                qi: i64 = qu - 128
-                out_q[r, c] = i8(qi)
+        loop_rows: i64 = n_rows
+        if loop_rows < 32:
+            loop_rows = 32
+        for r in prange(0, loop_rows):
+            if r < n_rows:
+                amax0: f32 = f32(0.0)
+                amax1: f32 = f32(0.0)
+                amax2: f32 = f32(0.0)
+                amax3: f32 = f32(0.0)
+                n4_cnt: i64 = n_cols // 4
+                n4: i64 = n4_cnt * 4
+                for q4 in range(0, n4_cnt):
+                    c4: i64 = q4 * 4
+                    if c4 >= 0 and c4 + 3 < n_cols:
+                        v0: f32 = src[r, c4]
+                        v1: f32 = src[r, c4 + 1]
+                        v2: f32 = src[r, c4 + 2]
+                        v3: f32 = src[r, c4 + 3]
+                        if v0 < f32(0.0):
+                            v0 = f32(0.0) - v0
+                        if v1 < f32(0.0):
+                            v1 = f32(0.0) - v1
+                        if v2 < f32(0.0):
+                            v2 = f32(0.0) - v2
+                        if v3 < f32(0.0):
+                            v3 = f32(0.0) - v3
+                        if v0 > amax0:
+                            amax0 = v0
+                        if v1 > amax1:
+                            amax1 = v1
+                        if v2 > amax2:
+                            amax2 = v2
+                        if v3 > amax3:
+                            amax3 = v3
+                amax: f32 = amax0
+                if amax1 > amax:
+                    amax = amax1
+                if amax2 > amax:
+                    amax = amax2
+                if amax3 > amax:
+                    amax = amax3
+                for c in range(n4, n_cols):
+                    v: f32 = src[r, c]
+                    if v < f32(0.0):
+                        v = f32(0.0) - v
+                    if v > amax:
+                        amax = v
+                scale: f32 = amax * inv_127
+                if scale < min_scale:
+                    scale = min_scale
+                inv_s: f32 = f32(1.0e12)
+                if scale > 0.0:
+                    inv_s = f32(1.0) / scale
+                elif scale < 0.0:
+                    inv_s = f32(1.0) / scale
+                out_scale[r] = scale
+                for c in range(0, n_cols):
+                    xf: f32 = src[r, c] * inv_s + f32(128.5)
+                    if xf < f32(1.5):
+                        xf = f32(1.5)
+                    if xf > f32(255.5):
+                        xf = f32(255.5)
+                    qu: i32 = i32(xf)
+                    if qu < i32(1):
+                        qu = i32(1)
+                    if qu > i32(255):
+                        qu = i32(255)
+                    out_q[r, c] = i8(qu - i32(128))
         return n_rows * n_cols
 
     return stdlib_int8_per_token_quant_f32
