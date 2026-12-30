@@ -978,6 +978,64 @@ def get_fp8_e4m3fn_dequant_u8() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_int8_per_token_quant_seq_f32() -> Any:
+    """Sequential (zero-`prange`-wakeup) symmetric INT8 per-token quantize for small batches (`R < 64`)."""
+
+    @verified
+    def stdlib_int8_per_token_quant_seq_f32(
+        src: Slice2D[f32],
+        out_q: MutSlice2D[i8],
+        out_scale: MutSlice[f32],
+    ) -> i64:
+        requires(rows(src) >= 1)
+        requires(rows(src) <= 1000000)
+        requires(cols(src) >= 1)
+        requires(cols(src) <= 65536)
+        requires(rows(out_q) == rows(src))
+        requires(cols(out_q) == cols(src))
+        requires(len(out_scale) == rows(src))
+        requires(finite(src))
+        ensures(result >= 1)
+        n_rows: i64 = rows(src)
+        n_cols: i64 = cols(src)
+        inv_127: f32 = f32(1.0 / 127.0)
+        min_scale: f32 = f32(1e-12)
+        for r in range(0, n_rows):
+            amax: f32 = f32(0.0)
+            for c in range(0, n_cols):
+                v: f32 = src[r, c]
+                if v < f32(0.0):
+                    v = f32(0.0) - v
+                if v > amax:
+                    amax = v
+            scale: f32 = amax * inv_127
+            if scale < min_scale:
+                scale = min_scale
+            inv_s: f32 = f32(1.0e12)
+            if scale > 0.0:
+                inv_s = f32(1.0) / scale
+            elif scale < 0.0:
+                inv_s = f32(1.0) / scale
+            out_scale[r] = scale
+            for c in range(0, n_cols):
+                xf: f32 = src[r, c] * inv_s + f32(128.5)
+                if xf < f32(1.5):
+                    xf = f32(1.5)
+                if xf > f32(255.5):
+                    xf = f32(255.5)
+                qu: i64 = i64(xf)
+                if qu < 1:
+                    qu = 1
+                if qu > 255:
+                    qu = 255
+                qi: i64 = qu - 128
+                out_q[r, c] = i8(qi)
+        return n_rows * n_cols
+
+    return stdlib_int8_per_token_quant_seq_f32
+
+
+@lru_cache(maxsize=1)
 def get_int8_per_token_quant_f32() -> Any:
     """Verified `prange` symmetric INT8 per-token quantize (`scale = amax / 127.0`)."""
 
@@ -1018,16 +1076,17 @@ def get_int8_per_token_quant_f32() -> Any:
                 inv_s = f32(1.0) / scale
             out_scale[r] = scale
             for c in range(0, n_cols):
-                xf: f32 = src[r, c] * inv_s
-                qi: i64 = 0
-                if xf >= f32(0.0):
-                    qi = i64(xf + f32(0.5))
-                else:
-                    qi = i64(xf - f32(0.5))
-                if qi < -127:
-                    qi = -127
-                if qi > 127:
-                    qi = 127
+                xf: f32 = src[r, c] * inv_s + f32(128.5)
+                if xf < f32(1.5):
+                    xf = f32(1.5)
+                if xf > f32(255.5):
+                    xf = f32(255.5)
+                qu: i64 = i64(xf)
+                if qu < 1:
+                    qu = 1
+                if qu > 255:
+                    qu = 255
+                qi: i64 = qu - 128
                 out_q[r, c] = i8(qi)
         return n_rows * n_cols
 
@@ -1137,7 +1196,10 @@ def int8_per_token_quant_f32(src_2d: Any, out_q: Optional[Any] = None, out_scale
     nr, nc = sa.shape
     oq = np.empty((nr, nc), dtype=np.int8) if out_q is None else out_q
     os_ = np.empty(nr, dtype=np.float32) if out_scale is None else out_scale
-    get_int8_per_token_quant_f32()(sa, oq, os_)
+    if nr * nc < 32768 and nr < 4:
+        get_int8_per_token_quant_seq_f32()(sa, oq, os_)
+    else:
+        get_int8_per_token_quant_f32()(sa, oq, os_)
     return oq, os_
 
 
@@ -2171,6 +2233,7 @@ __all__ = [
     "get_fp8_e4m3fn_quant_f32",
     "get_fp8_e4m3fn_dequant_u8",
     "get_int8_per_token_quant_f32",
+    "get_int8_per_token_quant_seq_f32",
     "get_radix_match_batch_i64",
     "lora_meta_prep_i32",
     "check_interleaved_av_u8",
