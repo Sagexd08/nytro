@@ -335,22 +335,55 @@ def adler32(data: Any, seed: int = 1) -> int:
     return int(get_adler32_seeded()(mv, seed_u32))
 
 
-def validate_utf8(data: bytes | np.ndarray) -> PyTuple[int, int]:
-    buf = np.frombuffer(data, dtype=np.uint8) if isinstance(data, (bytes, bytearray, memoryview)) else np.ascontiguousarray(data, dtype=np.uint8)
+def validate_utf8(data: bytes | bytearray | memoryview | Any) -> PyTuple[int, int]:
+    """Validate UTF-8 bytes without requiring NumPy (zero-dependency buffer path)."""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        mv = memoryview(data)
+        if not mv.c_contiguous:
+            mv = memoryview(mv.tobytes())
+        buf = mv.cast("B")
+        if len(buf) == 0:
+            return 0, 0
+        return get_validate_utf8()(buf)
+    if np is None:
+        raw = bytes(data)
+        if not raw:
+            return 0, 0
+        return get_validate_utf8()(memoryview(raw).cast("B"))
+    buf = np.ascontiguousarray(data, dtype=np.uint8)
     if buf.size == 0:
         return 0, 0
     return get_validate_utf8()(buf)
 
 
-def tokenize_json(data: bytes) -> List[str]:
-    buf = np.frombuffer(data, dtype=np.uint8)
-    if buf.size == 0:
-        return []
-    cap = buf.size + 1
-    tt = np.zeros(cap, dtype=np.uint8)
-    ts = np.zeros(cap, dtype=np.int32)
-    tl = np.zeros(cap, dtype=np.int32)
-    ntoks, status = get_tokenize_json()(buf, tt, ts, tl)
+def tokenize_json(data: bytes | bytearray | memoryview) -> List[str]:
+    """Tokenize RFC 8259 JSON bytes without requiring NumPy (zero-dependency buffer path)."""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        mv = memoryview(data)
+        if not mv.c_contiguous:
+            mv = memoryview(mv.tobytes())
+        raw_mv = mv.cast("B")
+        n = len(raw_mv)
+        if n == 0:
+            return []
+        raw_bytes = bytes(data) if not isinstance(data, bytes) else data
+        cap = n + 1
+        tt = bytearray(cap)
+        ts = array("i", [0]) * cap
+        tl = array("i", [0]) * cap
+        ntoks, status = get_tokenize_json()(raw_mv, memoryview(tt), memoryview(ts), memoryview(tl))
+    else:
+        if np is None:
+            return tokenize_json(bytes(data))
+        buf = np.ascontiguousarray(data, dtype=np.uint8)
+        if buf.size == 0:
+            return []
+        raw_bytes = buf.tobytes()
+        cap = int(buf.size) + 1
+        tt = np.zeros(cap, dtype=np.uint8)
+        ts = np.zeros(cap, dtype=np.int32)
+        tl = np.zeros(cap, dtype=np.int32)
+        ntoks, status = get_tokenize_json()(buf, tt, ts, tl)
     if status != 0:
         raise ValueError("Invalid RFC 8259 JSON syntax")
     return [data[int(ts[i]) : int(ts[i]) + int(tl[i])].decode("utf-8") for i in range(ntoks)]
